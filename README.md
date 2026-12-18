@@ -1,12 +1,12 @@
-# diatweaks (Personal Stripped-Down WinDiaTweaks Fork)
+# diatweaks
 
-A minimal, personal stripped-down fork of [WinDiaTweaks](https://github.com/zioder/WinDiaTweaks) for Dia on Windows.
+A minimal, personal stripped-down fork of [WinDiaTweaks](https://github.com/zioder/WinDiaTweaks) for Dia on Windows, featuring custom twists on the included tweaks.
 
 ## Included Tweaks
 
 - **Toolbar**
   - **Toolbar height** (`32 px`, `36 px`, `40 px`)
-  - **Toolbar in the title bar** (sidebar colors, top-tabs aware)
+  - **Toolbar in the title bar** (custom title bar / top-tabs integration, sidebar colors)
   - **Address bar** (`Toolbar (Dia)` or `Centered (Arc for Windows)`)
 - **Toolbar Items**
   - **Page loading animation** (`On (Dia)`, `Simplified`, `Off`)
@@ -19,7 +19,7 @@ A minimal, personal stripped-down fork of [WinDiaTweaks](https://github.com/ziod
 - **Opening Dia**
   - **Patch Dia however it's opened** (`normalLaunch`)
 
-Everything else (Peek, Tidy Tabs, Profile Emojis, Shortcuts, Floating New Tab / Lightbox, Arc Sidebar URL bar, History Suggestions, Downloads tweaks, Window Material, Square Corners, etc.) has been stripped out.
+Everything else from upstream WinDiaTweaks (Peek, Tidy Tabs, Profile Emojis, Shortcuts, Floating New Tab / Lightbox, Arc Sidebar URL bar, History Suggestions, Downloads tweaks, Window Material, Square Corners, etc.) has been stripped out to keep the patcher lean.
 
 ## Build
 
