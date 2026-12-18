@@ -1519,7 +1519,10 @@ static void LookOverride(const mux::DependencyObject& d, const mux::DependencyPr
         LookSaved s;
         s.el = winrt::make_weak(d);
         s.dp = dp;
-        LookRemember(s, d);
+        bool isBtnBg = dp == muxc::Border::BackgroundProperty() &&
+                       d.try_as<mux::FrameworkElement>() &&
+                       d.as<mux::FrameworkElement>().Name() == L"BackgroundBorder";
+        if (!isBtnBg) LookRemember(s, d);
         // Dia re-tints when the site changes: put the sidebar look straight back, before the frame is drawn,
         // and keep Dia's new value for when the tweak is turned off.
         s.token = d.RegisterPropertyChangedCallback(dp, [key](mux::DependencyObject const& o, mux::DependencyProperty const& p) {
@@ -1527,7 +1530,11 @@ static void LookOverride(const mux::DependencyObject& d, const mux::DependencyPr
             auto it = t_look.find(key);
             auto want = LookWant(p, o);
             if (it == t_look.end() || !want || o.ReadLocalValue(p) == want) return;
-            LookRemember(it->second, o);
+            // Never record transient VSM hover/pressed brushes on button BackgroundBorders as Dia's rest value.
+            bool isBtnBg = p == muxc::Border::BackgroundProperty() &&
+                           o.try_as<mux::FrameworkElement>() &&
+                           o.as<mux::FrameworkElement>().Name() == L"BackgroundBorder";
+            if (!isBtnBg) LookRemember(it->second, o);
             o.SetValue(p, want);
         });
         t_look[key] = s;
@@ -4137,8 +4144,21 @@ static void LayoutArcWin(ArcWinBar& b) {
     double w = textW <= room ? std::ceil(textW) : std::floor(room);
     double group = leftW + w + 2 * pad + rightW;
     double mid = barW / 2;
-    if (auto page = b.group.get(); page && page.ActualWidth() > 0)
-        mid = page.TransformToVisual(bar).TransformPoint({0, 0}).X + page.ActualWidth() / 2;
+    if (TitleBarMoveOn()) {
+        // In the title bar, stay centered over the full ContentGroup (webpage + chat panel).
+        if (auto page = b.group.get(); page && page.ActualWidth() > 0)
+            mid = page.TransformToVisual(bar).TransformPoint({0, 0}).X + page.ActualWidth() / 2;
+    } else if (auto src = b.st.source.get()) {
+        // In the webpage pane, center over the pane's NavigationBarHost so opening Chat recenters it.
+        mux::FrameworkElement pane = src;
+        for (mux::DependencyObject d = src; d; d = muxm::VisualTreeHelper::GetParent(d))
+            if (auto fe = d.try_as<mux::FrameworkElement>(); fe && fe.Name() == L"NavigationBarHost") {
+                pane = fe;
+                break;
+            }
+        if (pane.ActualWidth() > 0)
+            mid = pane.TransformToVisual(bar).TransformPoint({0, 0}).X + pane.ActualWidth() / 2;
+    }
     double x = mid - group / 2;
     if (x < fieldL + 4 || x + group > fieldR - 4) x = fieldL + (fieldR - fieldL - group) / 2;
     x = std::round(x);
@@ -5977,7 +5997,7 @@ static void AlignSidebarHeader() {
         // No toolbar to measure (Hide toolbar has it away, as when Dia starts): the row's own middle, for
         // what hasn't been lined up yet; what has keeps its last nudge until the toolbar is back.
         double rowMid = header.TransformToVisual(nullptr).TransformPoint({0, (float)(header.ActualHeight() / 2)}).Y + lift;
-        bool measured = !std::isnan(target) && std::abs(target - rowMid) <= 8;
+        bool measured = !std::isnan(target) && std::abs(target - rowMid) <= 14;
         int n = muxm::VisualTreeHelper::GetChildrenCount(header);
         for (int i = 0; i < n; i++) {
             // Dia's buttons in the row, the space / profile name (HeaderContentHost), and Centered's
@@ -5999,7 +6019,7 @@ static void AlignSidebarHeader() {
                     measure = btn;
             double mid = BoxMid(measure) - now + lift;
             double want = std::round(((measured ? target : rowMid) - mid) * 2) / 2;
-            if (std::abs(want) > 6) continue;
+            if (std::abs(want) > 12) continue;
             if (std::abs(now - want) > 0.25) b.Translation({0, (float)want, 0});
             if (!known) t_headerAligned.push_back(winrt::make_weak<mux::UIElement>(b));
         }
@@ -7103,11 +7123,11 @@ static std::vector<winrt::Windows::Graphics::RectInt32> ArcHeaderButtons(const m
                 if (auto panel = FindByName(bar, name).try_as<muxc::Panel>())
                     for (auto const& child : panel.Children()) take(child.try_as<mux::FrameworkElement>());
         }
-    // The native sidebar logo also needs passthrough with the regular and Centered toolbars. Dia's
-    // caption region can cover it even though only Arc sidebar mode has an entry in t_arc.
+    // The native sidebar header buttons (logo, tab search chevron, space switcher) also need passthrough
+    // with the regular and Centered toolbars, or Dia's caption drag region swallows clicks on them.
     if (auto header = FindInRoot(L"WindowDragHeader", root); header && header.IsLoaded() && ShownOnScreen(header)) {
-        auto logo = FindByName(header, L"AppMenuButton");
-        if (logo && logo.IsLoaded() && ShownOnScreen(logo)) take(logo);
+        for (auto name : {L"AppMenuButton", L"OverflowButton", L"SpaceSwitcherButton"})
+            if (auto btn = FindByName(header, name); btn && btn.IsLoaded() && ShownOnScreen(btn)) take(btn);
     }
     if (!ArcSidebarOn()) return out;
     for (auto& [h, st] : t_arc) {
@@ -7510,12 +7530,16 @@ static void HookSiteMenu(const muxc::Button& siteMenu) {
     siteMenu.Click([](wf::IInspectable const& s, auto&&) {
         auto b = s.try_as<muxc::Button>();
         if (!b || !b.XamlRoot()) return;
-        auto fill = [weak = winrt::make_weak(b)] {
+        auto attempt = std::make_shared<std::function<void(int)>>();
+        auto weak = winrt::make_weak(b);
+        *attempt = [weak, attempt](int triesLeft) {
             auto b = weak.get();
             if (!b || !b.XamlRoot()) return;
+            bool found = false;
             for (auto popup : muxm::VisualTreeHelper::GetOpenPopupsForXamlRoot(b.XamlRoot())) {
                 auto presenter = popup.Child().try_as<muxc::MenuFlyoutPresenter>();
                 if (!presenter) continue;
+                found = true;
                 try {
                     if (auto src = presenter.ItemsSource().try_as<wf::Collections::IVector<muxc::MenuFlyoutItemBase>>())
                         FillSiteMenu(src, b);
@@ -7525,8 +7549,10 @@ static void HookSiteMenu(const muxc::Button& siteMenu) {
                 }
                 popup.Closed([](auto&&, auto&&) { PressPendingBookmark(); });
             }
+            if (!found && triesLeft > 0) AfterFrames(1, [attempt, triesLeft] { (*attempt)(triesLeft - 1); });
         };
-        if (auto q = b.DispatcherQueue()) q.TryEnqueue(winrt::Microsoft::UI::Dispatching::DispatcherQueuePriority::High, fill);
+        if (auto q = b.DispatcherQueue())
+            q.TryEnqueue(winrt::Microsoft::UI::Dispatching::DispatcherQueuePriority::Normal, [attempt] { (*attempt)(6); });
     });
 }
 
@@ -7717,11 +7743,11 @@ struct ChatHover {
 };
 static thread_local std::vector<ChatHover> t_chatHover;
 
-static void ShowChatBox(const muxc::Button& b) {
+static void ShowChatBox(const muxc::Button& b, int force = -1) {
     for (auto& c : t_chatHover)
         if (c.button.get() == b)
             if (auto border = c.border.get()) {
-                double want = b.IsPointerOver() ? 1.0 : 0.0;
+                double want = (force >= 0 ? force != 0 : b.IsPointerOver()) ? 1.0 : 0.0;
                 if (border.Opacity() != want) border.Opacity(want);
             }
 }
@@ -7773,12 +7799,16 @@ static void UpdateChatButtonHover() {
         if (iconOnly) LiftChatIcon(b, true);
         if (std::none_of(hooked.begin(), hooked.end(), [&](auto& w) { return w.get() == b; })) {
             hooked.push_back(winrt::make_weak(b));
-            auto update = mux::Input::PointerEventHandler([](wf::IInspectable const& s, mux::Input::PointerRoutedEventArgs const&) {
-                if (auto btn = s.try_as<muxc::Button>()) ShowChatBox(btn);
+            auto enter = mux::Input::PointerEventHandler([](wf::IInspectable const& s, mux::Input::PointerRoutedEventArgs const&) {
+                if (auto btn = s.try_as<muxc::Button>()) ShowChatBox(btn, 1);
             });
-            for (auto ev : {mux::UIElement::PointerEnteredEvent(), mux::UIElement::PointerExitedEvent(),
+            auto leave = mux::Input::PointerEventHandler([](wf::IInspectable const& s, mux::Input::PointerRoutedEventArgs const&) {
+                if (auto btn = s.try_as<muxc::Button>()) ShowChatBox(btn, 0);
+            });
+            b.AddHandler(mux::UIElement::PointerEnteredEvent(), winrt::box_value(enter), true);
+            for (auto ev : {mux::UIElement::PointerExitedEvent(),
                             mux::UIElement::PointerCaptureLostEvent(), mux::UIElement::PointerCanceledEvent()})
-                b.AddHandler(ev, winrt::box_value(update), true);
+                b.AddHandler(ev, winrt::box_value(leave), true);
         }
         border.Opacity(b.IsPointerOver() ? 1.0 : 0.0);
     }
@@ -7887,11 +7917,11 @@ bool Ui_Tick() {
     }
     bool changed = false;
     const char* stage = "states";  // which step failed, for the log
-    static thread_local bool cleanedDisabled = false;
+    static thread_local int disabledCleanTicks = 0;
     bool disabled = Engine_Disabled();
-    if (!disabled) cleanedDisabled = false;
+    if (!disabled) disabledCleanTicks = 0;
     try {
-        if (disabled && cleanedDisabled) {
+        if (disabled && disabledCleanTicks >= 3) {
             if (tick % 5 == 0) {
                 stage = "settings";
                 ScanForSettings();
@@ -7901,7 +7931,7 @@ bool Ui_Tick() {
             }
             return false;
         }
-        if (tick % 2 == 0) changed = UpdateStates();
+        if (disabled || tick % 2 == 0) changed = UpdateStates();
         UpdateAddressWheelHook();
         stage = "arc";
         UpdateAddressBars();
@@ -7939,7 +7969,7 @@ bool Ui_Tick() {
             AlignSidebarHeader();
         }
         if (disabled || tick % 3 == 1) UpdateDownloadsFolderButton();
-        if (disabled) cleanedDisabled = true;
+        if (disabled) disabledCleanTicks++;
         if (tick % 5 == 0) {
             stage = "settings";
             ScanForSettings();
