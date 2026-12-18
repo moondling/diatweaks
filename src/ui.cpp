@@ -1379,6 +1379,17 @@ static bool TitleBarMoveWanted(bool split) {
            !(Engine_TweakOn(L"arcUrlBar") && Engine_TweakValue(L"arcUrlBar") != L"windows");
 }
 
+// True for a main window pane's toolbar (inside ContentGroup or our titleBar host);
+// false for Dia's built-in Peek overlay card so opening Peek never triggers split view or steals the toolbar.
+static bool IsMainPaneToolbar(const mux::DependencyObject& d) {
+    for (auto p = d; p; p = muxm::VisualTreeHelper::GetParent(p))
+        if (auto fe = p.try_as<mux::FrameworkElement>()) {
+            auto n = fe.Name();
+            if (n == L"ContentGroup" || n == L"diatweaksTitleBar") return true;
+        }
+    return false;
+}
+
 static bool UpdateStates() {
     std::map<std::wstring, bool> now;
     now[L"sidebarOpen"] = ComputeSidebarOpen();
@@ -1387,7 +1398,7 @@ static bool UpdateStates() {
         std::map<void*, int> bars;  // per window (XAML root)
         bool split = false;
         for (auto h : FindNodes(L"NavigationBarContent"))
-            if (auto fe = Obj<mux::FrameworkElement>(h); fe && ShownOnScreen(fe))
+            if (auto fe = Obj<mux::FrameworkElement>(h); fe && ShownOnScreen(fe) && IsMainPaneToolbar(fe))
                 if (auto root = fe.XamlRoot()) split |= ++bars[winrt::get_abi(root)] > 1;
         now[L"split"] = split;
     }
@@ -3078,7 +3089,7 @@ static void AdoptActiveTab(ArcState& st, bool sidebar = true) {
     std::vector<mux::FrameworkElement> bars;
     for (auto h : FindNodes(L"NavigationBarContent")) {
         auto fe = Obj<mux::FrameworkElement>(h);
-        if (fe && fe.IsLoaded() && fe.XamlRoot() == root && ShownOnScreen(fe)) bars.push_back(fe);
+        if (fe && fe.IsLoaded() && fe.XamlRoot() == root && ShownOnScreen(fe) && IsMainPaneToolbar(fe)) bars.push_back(fe);
     }
     mux::FrameworkElement active{nullptr};
     if (bars.size() == 1) {
@@ -4531,7 +4542,7 @@ static void HideOtherArcWinBars() {
     bool split = Ui_State(L"split");
     for (auto h : FindNodes(L"NavigationBarContent")) {
         auto nb = Obj<mux::FrameworkElement>(h);
-        if (!nb) continue;
+        if (!nb || !IsMainPaneToolbar(nb)) continue;
         bool under = false;
         for (auto& [gh, b] : t_arcWin)
             if (b.st.source.get() == nb) under = true;
@@ -5349,7 +5360,7 @@ static void UpdateTitleBar() {
             if (!b || b.XamlRoot() != root) continue;
             auto parent = muxm::VisualTreeHelper::GetParent(b).try_as<muxc::Grid>();
             if (!parent || parent.Name() != L"NavigationChromeHost") continue;
-            if (inWindow(paneOf(parent))) bars.push_back(b);
+            if (IsMainPaneToolbar(b) && inWindow(paneOf(parent))) bars.push_back(b);
         }
         auto ours = st.bar.get();
         mux::FrameworkElement oursPane{nullptr};
