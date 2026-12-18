@@ -16,6 +16,10 @@ A minimal, personal stripped-down fork of [WinDiaTweaks](https://github.com/ziod
   - **Downloads folder button**
 - **Page**
   - **Still New Tab background**
+- **Sidebar & Tab Bar**
+  - **Chat icon on tabs with Chat open** — shows a subtle chat icon on sidebar tabs that have the Chat panel open.
+- **Peek**
+  - **Peek links (Extension)** — bundles `extension/peek` (load unpacked from `%USERPROFILE%\WinDiaTweaks\extension\peek` in `dia://extensions`) and intercepts Shift+click so it uses the extension instead of Dia's built-in Peek.
 - **Media Controls**
   - **Media Controls** + **Wait for Picture in Picture**
 - **Opening Dia**

@@ -7918,6 +7918,110 @@ static void UpdateAddressButtonHover() {
         }
 }
 
+// ---- Peek extension config: writes extension\peek\config.json next to bin\ whenever Peek settings change.
+static void UpdatePeekConfig() {
+    auto num = [](const wchar_t* key, int fallback) {
+        std::wstring v = Engine_TweakValue(key);
+        return v.empty() ? fallback : _wtoi(v.c_str());
+    };
+    std::wstring trigger = Engine_TweakValue(L"peekTrigger");
+    if (trigger != L"external" && trigger != L"pinned") trigger = L"shift";
+    bool on = Engine_TweakOn(L"peek") && !Engine_SafeMode() && !Engine_Disabled();
+    std::wstring json = L"{\"enabled\": " + std::wstring(on ? L"true" : L"false") +
+                        L", \"trigger\": \"" + trigger + L"\", \"width\": " + std::to_wstring(num(L"peekWidth", 70)) +
+                        L", \"height\": " + std::to_wstring(num(L"peekHeight", 95)) +
+                        L", \"blur\": " + (Engine_TweakOn(L"peekBlur") ? L"true" : L"false") +
+                        L", \"blurRadius\": " + std::to_wstring(num(L"peekBlurRadius", 6)) +
+                        L", \"darkness\": " + std::to_wstring(num(L"peekDarkness", 25)) + L"}\n";
+    static std::wstring written;
+    if (json == written) return;
+    std::wstring dir = Engine_Dir() + L"\\..\\extension\\peek";
+    if (GetFileAttributesW(dir.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    std::ofstream out(dir + L"\\config.json", std::ios::binary | std::ios::trunc);
+    if (!out) return;
+    out << N(json);
+    written = json;
+    Log("peek: settings written (%s)", on ? "enabled" : "disabled");
+}
+
+// ---- Chat icon on sidebar tabs that have the Chat panel open.
+static thread_local std::map<void*, winrt::weak_ref<muxc::UserControl>> t_chatTabRows;
+static thread_local std::vector<std::pair<winrt::weak_ref<muxc::Grid>, winrt::weak_ref<muxc::FontIcon>>> t_chatTabIcons;
+
+static void UpdateTabChatIndicators() {
+    bool on = Engine_TweakOn(L"tabChatIndicator");
+    t_chatTabIcons.erase(std::remove_if(t_chatTabIcons.begin(), t_chatTabIcons.end(),
+                                        [](auto& p) { return !p.first.get() || !p.second.get(); }),
+                         t_chatTabIcons.end());
+    for (auto it = t_chatTabRows.begin(); it != t_chatTabRows.end();)
+        it = it->second.get() ? std::next(it) : t_chatTabRows.erase(it);
+    if (!on) {
+        for (auto& [wg, wi] : t_chatTabIcons)
+            if (auto g = wg.get(); auto ic = wi.get()) {
+                uint32_t idx;
+                if (g.Children().IndexOf(ic, idx)) g.Children().RemoveAt(idx);
+            }
+        t_chatTabIcons.clear();
+        t_chatTabRows.clear();
+        return;
+    }
+    // Which windows currently have Dia's Chat side panel open?
+    std::set<void*> chatOpenRoots;
+    for (auto h : FindNodes(L"AssistantPanelHost")) {
+        auto panel = Obj<mux::FrameworkElement>(h);
+        if (panel && panel.XamlRoot() && ShownOnScreen(panel) && panel.ActualWidth() >= 1)
+            chatOpenRoots.insert(winrt::get_abi(panel.XamlRoot()));
+    }
+    auto fg = SidebarTextBrush();
+    for (auto h : FindNodes(L"RowsPanel")) {
+        auto panel = Obj<muxc::Panel>(h);
+        if (!panel || !panel.XamlRoot()) continue;
+        bool rootHasChat = chatOpenRoots.count(winrt::get_abi(panel.XamlRoot())) != 0;
+        for (auto const& child : panel.Children()) {
+            auto uc = child.try_as<muxc::UserControl>();
+            if (!uc) continue;
+            auto g = uc.Content().try_as<muxc::Grid>();
+            if (!g || g.ColumnDefinitions().Size() != 5) continue;
+            bool active = false;
+            if (auto b = uc.Background().try_as<muxm::SolidColorBrush>()) active = b.Color().A == 255;
+            void* id = winrt::get_abi(uc);
+            if (active && ShownOnScreen(uc)) {
+                if (rootHasChat) t_chatTabRows[id] = winrt::make_weak(uc);
+                else t_chatTabRows.erase(id);
+            }
+            bool hasChat = t_chatTabRows.count(id) != 0;
+            muxc::FontIcon icon{nullptr};
+            for (auto const& c : g.Children())
+                if (auto fi = c.try_as<muxc::FontIcon>(); fi && fi.Name() == L"diatweaksTabChatIcon") {
+                    icon = fi;
+                    break;
+                }
+            if (!hasChat) {
+                if (icon) {
+                    uint32_t idx;
+                    if (g.Children().IndexOf(icon, idx)) g.Children().RemoveAt(idx);
+                }
+                continue;
+            }
+            if (!icon) {
+                icon = muxc::FontIcon();
+                icon.Name(L"diatweaksTabChatIcon");
+                icon.Glyph(L"\uE8BD");
+                icon.FontSize(12);
+                icon.Opacity(0.65);
+                icon.IsHitTestVisible(false);
+                icon.HorizontalAlignment(mux::HorizontalAlignment::Right);
+                icon.VerticalAlignment(mux::VerticalAlignment::Center);
+                icon.Margin({0, 0, 6, 0});
+                muxc::Grid::SetColumn(icon, 3);
+                g.Children().Append(icon);
+                t_chatTabIcons.push_back({winrt::make_weak(g), winrt::make_weak(icon)});
+            }
+            if (fg && icon.Foreground() != fg) icon.Foreground(fg);
+        }
+    }
+}
+
 bool Ui_Tick() {
     static thread_local int tick = 0;
     tick++;
@@ -7977,12 +8081,14 @@ bool Ui_Tick() {
             UpdateChatButtonHover();
             UpdateLoadingClip();
             UpdateBookmarkInMenu();
+            UpdateTabChatIndicators();
             AlignSidebarHeader();
         }
         if (disabled || tick % 3 == 1) UpdateDownloadsFolderButton();
-        if (disabled) disabledCleanTicks++;
+        if (disabled) UpdatePeekConfig(), disabledCleanTicks++;
         if (tick % 5 == 0) {
             stage = "settings";
+            UpdatePeekConfig();
             ScanForSettings();
             SyncToggles();
             SyncUpdates();

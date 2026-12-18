@@ -1483,6 +1483,21 @@ static int CmdInstall(int argc, wchar_t** argv) {
         fwprintf(stderr, L"Couldn't write %ls\\tweaks.conf.\n", to.c_str());
         return 1;
     }
+    // Copy the optional Peek extension alongside bin\ (into <parent>\extension\peek).
+    std::wstring extSrc = g_dir + L"\\extension\\peek";
+    if (GetFileAttributesW(extSrc.c_str()) == INVALID_FILE_ATTRIBUTES) extSrc = g_dir + L"\\..\\extension\\peek";
+    if (GetFileAttributesW(extSrc.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        std::wstring extDst = to + L"\\..\\extension\\peek";
+        SHCreateDirectoryExW(nullptr, extDst.c_str(), nullptr);
+        for (const wchar_t* f : {L"manifest.json", L"background.js", L"content.js"}) {
+            std::wstring srcF = extSrc + L"\\" + f;
+            if (GetFileAttributesW(srcF.c_str()) != INVALID_FILE_ATTRIBUTES)
+                CopyFileW(srcF.c_str(), (extDst + L"\\" + f).c_str(), FALSE);
+        }
+        std::wstring dstCfg = extDst + L"\\config.json";
+        if (GetFileAttributesW(dstCfg.c_str()) == INVALID_FILE_ATTRIBUTES)
+            CopyFileW((extSrc + L"\\config.json").c_str(), dstCfg.c_str(), FALSE);
+    }
     CreateShortcuts(to, false);
     DeleteFileW((to + L"\\auto-attach.ps1").c_str());  // replaced by DiaLauncher.exe --watch
     std::wstring tool = to + L"\\diatweaks.exe";
