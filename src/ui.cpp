@@ -4901,7 +4901,7 @@ static void TitleSet(TitleBarState& st, const mux::FrameworkElement& fe, const m
     bool known = false;
     for (auto& saved : st.compact) if (saved.el.get() == fe && saved.dp == dp) { known = true; break; }
     if (!known) st.compact.push_back(SaveProp(fe, dp));
-    fe.SetValue(dp, value);
+    if (fe.ReadLocalValue(dp) != value) fe.SetValue(dp, value);
 }
 
 static void RestoreTopTabInset(TitleBarState& st) {

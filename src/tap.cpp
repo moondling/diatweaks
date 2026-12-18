@@ -399,13 +399,17 @@ static bool LookupProp(InstanceHandle h, const std::wstring& prop, unsigned& idx
 }
 
 static void ApplySetter(InstanceHandle h, const Setter& s) {
+    auto& perElem = g_applied[h];
+    // Fast path: already applied with the exact same value text — skip GetPropertyValuesChain COM call.
+    for (auto& [existingIdx, existing] : perElem) {
+        if (existing.propName == s.prop && existing.ourText == s.value) return;
+    }
     unsigned idx = 0;
     bool hasLocal = false;
     std::wstring vt;
     auto vtIt = g_valueType.find(s.prop);
     if (vtIt != g_valueType.end()) vt = vtIt->second;
 
-    auto& perElem = g_applied[h];
     std::wstring localType, localText;
     if (!LookupProp(h, s.prop, idx, vt, hasLocal, &localType, &localText)) {
         Log("no property %s on element", Wide2Narrow(s.prop).c_str());
@@ -503,18 +507,14 @@ static void Evaluate(InstanceHandle h) {
         Restore(h);
         return;
     }
-    // drop props no longer wanted
+    // Drop props no longer wanted — match by propName in memory (no LookupProp COM calls).
     auto ap = g_applied.find(h);
     if (ap != g_applied.end()) {
-        std::vector<unsigned> keep;
-        for (auto* s : wanted) {
-            unsigned idx;
-            bool dummyLocal;
-            std::wstring dummyType;
-            if (LookupProp(h, s->prop, idx, dummyType, dummyLocal)) keep.push_back(idx);
-        }
         for (auto a = ap->second.begin(); a != ap->second.end();) {
-            if (std::find(keep.begin(), keep.end(), a->first) == keep.end()) {
+            bool keep = false;
+            for (auto* s : wanted)
+                if (s->prop == a->second.propName) { keep = true; break; }
+            if (!keep) {
                 UndoOne(h, a->first, a->second);
                 a = ap->second.erase(a);
             } else ++a;
@@ -992,7 +992,8 @@ public:
             } else if (std::find(g_roots.begin(), g_roots.end(), el.Handle) == g_roots.end())
                 g_roots.push_back(el.Handle);
             if (!g_disabled) {
-                EvaluateSubtree(el.Handle);
+                if (n.children.empty()) Evaluate(el.Handle);
+                else EvaluateSubtree(el.Handle);
                 if (!name.empty()) Ui_ElementAdded(name);
             } else if (name == L"advanced") {
                 Ui_ElementAdded(name);
