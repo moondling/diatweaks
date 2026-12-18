@@ -1180,27 +1180,31 @@ static mux::FrameworkElement BuildPage(NavHook& hook) {
 
     std::vector<std::wstring> order;
     std::map<std::wstring, std::vector<mux::FrameworkElement>> sections;
+    std::vector<mux::FrameworkElement> appRows;
     for (auto& t : Engine_Tweaks()) {
         if (t.key == L"checkForUpdates") continue;  // shown inside Updates section
+        if (t.key == L"normalLaunch") {
+            appRows.push_back(Row(t));
+            continue;
+        }
         std::wstring s = t.section.empty() ? L"Other" : t.section;
         if (!sections.count(s)) order.push_back(s);
         sections[s].push_back(Row(t));
     }
     for (auto& s : order) stack.Children().Append(Section(s, sections[s]));
 
-    stack.Children().Append(Section(
-        L"DiaTweaks",
-        {ButtonRow(L"\uE711",
-                   Engine_Disabled() ? L"Enable tweaks" : L"Disable tweaks",
-                   Engine_Disabled() ? L"Restore your previously enabled tweaks."
-                                     : L"Pause all tweaks and restore Dia's defaults, remembering which ones were on.",
-                   Engine_Disabled() ? L"Enable tweaks" : L"Disable tweaks",
-                   [] { Engine_SetDisabled(!Engine_Disabled()); }),
-         ButtonRow(L"\uE946", L"DiaTweaks (Personal Lite)",
-                   L"Minimized fork for personal use.",
-                   L"Open folder", [] {
-                       ShellExecuteW(nullptr, L"open", Engine_Dir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-                   })}));
+    appRows.push_back(ButtonRow(L"\uE711",
+                                Engine_Disabled() ? L"Enable tweaks" : L"Disable tweaks",
+                                Engine_Disabled() ? L"Restore your previously enabled tweaks."
+                                                  : L"Pause all tweaks and restore Dia's defaults, remembering which ones were on.",
+                                Engine_Disabled() ? L"Enable tweaks" : L"Disable tweaks",
+                                [] { Engine_SetDisabled(!Engine_Disabled()); }));
+    appRows.push_back(ButtonRow(L"\uE946", L"DiaTweaks (Personal Lite)",
+                                L"Minimized fork for personal use.",
+                                L"Open folder", [] {
+                                    ShellExecuteW(nullptr, L"open", Engine_Dir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                                }));
+    stack.Children().Append(Section(L"DiaTweaks", appRows));
 
     scroll.Content(stack);
     root.Children().Append(scroll);
@@ -7918,21 +7922,11 @@ static void UpdateAddressButtonHover() {
         }
 }
 
-// ---- Peek extension config: writes extension\peek\config.json next to bin\ whenever Peek settings change.
+// ---- Peek extension config: writes extension\peek\config.json next to bin\ whenever Peek toggles.
 static void UpdatePeekConfig() {
-    auto num = [](const wchar_t* key, int fallback) {
-        std::wstring v = Engine_TweakValue(key);
-        return v.empty() ? fallback : _wtoi(v.c_str());
-    };
-    std::wstring trigger = Engine_TweakValue(L"peekTrigger");
-    if (trigger != L"external" && trigger != L"pinned") trigger = L"shift";
     bool on = Engine_TweakOn(L"peek") && !Engine_SafeMode() && !Engine_Disabled();
     std::wstring json = L"{\"enabled\": " + std::wstring(on ? L"true" : L"false") +
-                        L", \"trigger\": \"" + trigger + L"\", \"width\": " + std::to_wstring(num(L"peekWidth", 70)) +
-                        L", \"height\": " + std::to_wstring(num(L"peekHeight", 95)) +
-                        L", \"blur\": " + (Engine_TweakOn(L"peekBlur") ? L"true" : L"false") +
-                        L", \"blurRadius\": " + std::to_wstring(num(L"peekBlurRadius", 6)) +
-                        L", \"darkness\": " + std::to_wstring(num(L"peekDarkness", 25)) + L"}\n";
+                        L", \"trigger\": \"pinned\", \"width\": 70, \"height\": 95, \"blur\": false, \"blurRadius\": 0, \"darkness\": 25}\n";
     static std::wstring written;
     if (json == written) return;
     std::wstring dir = Engine_Dir() + L"\\..\\extension\\peek";
@@ -7973,52 +7967,66 @@ static void UpdateTabChatIndicators() {
             chatOpenRoots.insert(winrt::get_abi(panel.XamlRoot()));
     }
     auto fg = SidebarTextBrush();
-    for (auto h : FindNodes(L"RowsPanel")) {
-        auto panel = Obj<muxc::Panel>(h);
-        if (!panel || !panel.XamlRoot()) continue;
-        bool rootHasChat = chatOpenRoots.count(winrt::get_abi(panel.XamlRoot())) != 0;
-        for (auto const& child : panel.Children()) {
-            auto uc = child.try_as<muxc::UserControl>();
-            if (!uc) continue;
-            auto g = uc.Content().try_as<muxc::Grid>();
-            if (!g || g.ColumnDefinitions().Size() != 5) continue;
-            bool active = false;
-            if (auto b = uc.Background().try_as<muxm::SolidColorBrush>()) active = b.Color().A == 255;
-            void* id = winrt::get_abi(uc);
-            if (active && ShownOnScreen(uc)) {
-                if (rootHasChat) t_chatTabRows[id] = winrt::make_weak(uc);
-                else t_chatTabRows.erase(id);
-            }
-            bool hasChat = t_chatTabRows.count(id) != 0;
-            muxc::FontIcon icon{nullptr};
-            for (auto const& c : g.Children())
-                if (auto fi = c.try_as<muxc::FontIcon>(); fi && fi.Name() == L"diatweaksTabChatIcon") {
-                    icon = fi;
-                    break;
+    std::function<void(const mux::DependencyObject&, bool)> walkTabs = [&](const mux::DependencyObject& d, bool rootHasChat) {
+        if (!d) return;
+        if (auto uc = d.try_as<muxc::UserControl>()) {
+            if (auto g = uc.Content().try_as<muxc::Grid>(); g && g.ColumnDefinitions().Size() == 5) {
+                bool active = false;
+                if (auto b = uc.Background().try_as<muxm::SolidColorBrush>()) active = b.Color().A == 255;
+                void* id = winrt::get_abi(uc);
+                if (active && ShownOnScreen(uc)) {
+                    if (rootHasChat) t_chatTabRows[id] = winrt::make_weak(uc);
+                    else t_chatTabRows.erase(id);
                 }
-            if (!hasChat) {
-                if (icon) {
-                    uint32_t idx;
-                    if (g.Children().IndexOf(icon, idx)) g.Children().RemoveAt(idx);
+                bool hasChat = t_chatTabRows.count(id) != 0;
+                muxc::FontIcon icon{nullptr};
+                for (auto const& c : g.Children())
+                    if (auto fi = c.try_as<muxc::FontIcon>(); fi && fi.Name() == L"diatweaksTabChatIcon") {
+                        icon = fi;
+                        break;
+                    }
+                if (!hasChat) {
+                    if (icon) {
+                        uint32_t idx;
+                        if (g.Children().IndexOf(icon, idx)) g.Children().RemoveAt(idx);
+                    }
+                    return;
                 }
-                continue;
+                if (!icon) {
+                    icon = muxc::FontIcon();
+                    icon.Name(L"diatweaksTabChatIcon");
+                    icon.Glyph(L"\uE8BD");
+                    icon.FontSize(12);
+                    icon.Opacity(0.65);
+                    icon.IsHitTestVisible(false);
+                    icon.HorizontalAlignment(mux::HorizontalAlignment::Center);
+                    icon.VerticalAlignment(mux::VerticalAlignment::Center);
+                    muxc::Grid::SetColumn(icon, 4);
+                    g.Children().Append(icon);
+                    t_chatTabIcons.push_back({winrt::make_weak(g), winrt::make_weak(icon)});
+                }
+                // Hide while Dia's Close tab (×) button is visible in column 4 (hover state).
+                bool closeShown = false;
+                for (auto const& c : g.Children())
+                    if (auto btn = c.try_as<muxc::Button>(); btn && muxc::Grid::GetColumn(btn) == 4 &&
+                        btn.Visibility() == mux::Visibility::Visible) {
+                        closeShown = true;
+                        break;
+                    }
+                auto vis = closeShown ? mux::Visibility::Collapsed : mux::Visibility::Visible;
+                if (icon.Visibility() != vis) icon.Visibility(vis);
+                if (fg && icon.Foreground() != fg) icon.Foreground(fg);
+                return;
             }
-            if (!icon) {
-                icon = muxc::FontIcon();
-                icon.Name(L"diatweaksTabChatIcon");
-                icon.Glyph(L"\uE8BD");
-                icon.FontSize(12);
-                icon.Opacity(0.65);
-                icon.IsHitTestVisible(false);
-                icon.HorizontalAlignment(mux::HorizontalAlignment::Right);
-                icon.VerticalAlignment(mux::VerticalAlignment::Center);
-                icon.Margin({0, 0, 6, 0});
-                muxc::Grid::SetColumn(icon, 3);
-                g.Children().Append(icon);
-                t_chatTabIcons.push_back({winrt::make_weak(g), winrt::make_weak(icon)});
-            }
-            if (fg && icon.Foreground() != fg) icon.Foreground(fg);
         }
+        int cnt = muxm::VisualTreeHelper::GetChildrenCount(d);
+        for (int i = 0; i < cnt; i++) walkTabs(muxm::VisualTreeHelper::GetChild(d, i), rootHasChat);
+    };
+    for (auto h : FindNodes(L"SpacePagingRoot")) {
+        auto rootEl = Obj<mux::FrameworkElement>(h);
+        if (!rootEl || !rootEl.XamlRoot() || !ShownOnScreen(rootEl)) continue;
+        bool rootHasChat = chatOpenRoots.count(winrt::get_abi(rootEl.XamlRoot())) != 0;
+        walkTabs(rootEl, rootHasChat);
     }
 }
 
