@@ -5027,7 +5027,7 @@ static void RemoveTopTabInset(TitleBarState& st, const mux::FrameworkElement& st
 }
 
 static double ToolbarHeightChoice() {
-    return Engine_TweakOn(L"toolbarHeight") ? 32 : 36;
+    return Engine_TweakOn(L"toolbarHeight") ? 34 : 36;
 }
 
 static void CompactTitleBar(TitleBarState& st) {
@@ -5080,7 +5080,7 @@ static void CompactTitleBar(TitleBarState& st) {
         }
         TitleSet(st, fe, mux::FrameworkElement::VerticalAlignmentProperty(), winrt::box_value(mux::VerticalAlignment::Center));
     }
-    if (height == 32 && !Engine_TweakOn(L"arcUrlBar"))
+    if (height <= 34 && !Engine_TweakOn(L"arcUrlBar"))
         if (auto editor = FindByName(bar, L"AddressRichEditBox"))
             if (auto offset = editor.RenderTransform().try_as<muxm::TranslateTransform>(); offset && std::abs(offset.Y()) > 0.1) {
                 muxm::TranslateTransform centered;
@@ -6311,7 +6311,7 @@ static double NowMs() {
 // The toolbar's pane row is outside what the rules reach. Use the selected height for the slide too,
 // before a newly opened tab has completed layout.
 static double RequestedPaneHeight() {
-    return Engine_TweakOn(L"toolbarHeight") ? 32 : 0;
+    return Engine_TweakOn(L"toolbarHeight") ? 34 : 0;
 }
 
 static double BarHeight(BarAnim& a) {
@@ -6345,7 +6345,7 @@ static void ShortAddrSet(const mux::FrameworkElement& o, const mux::DependencyPr
 }
 
 static void UpdateShortAddressCentering() {
-    bool on = Engine_TweakOn(L"toolbarHeight") && !Engine_TweakOn(L"arcUrlBar") && !TitleBarMoveOn();
+    bool on = Engine_TweakOn(L"toolbarHeight");
     if (!on) {
         for (auto& s : t_shortAddrSaved) PutBack(s);
         t_shortAddrSaved.clear();
@@ -6357,6 +6357,14 @@ static void UpdateShortAddressCentering() {
     for (auto h : FindNodes(L"NavigationBarHost")) {
         auto bar = Obj<mux::FrameworkElement>(h);
         if (!bar) continue;
+        // Skip toolbars moved into diatweaksTitleBar (CompactTitleBar handles them) or hosting Centered's strip.
+        bool inTitleBar = false;
+        for (mux::DependencyObject p = bar; p; p = muxm::VisualTreeHelper::GetParent(p))
+            if (auto fe = p.try_as<mux::FrameworkElement>(); fe && fe.Name() == L"diatweaksTitleBar") {
+                inTitleBar = true;
+                break;
+            }
+        if (inTitleBar || FindByName(bar, L"diatweaksArcWinStrip")) continue;
         for (auto name : {L"AssistantBarHost", L"AssistantBar", L"TitleGrid", L"UrlBarHitTarget"}) {
             if (auto fe = FindByName(bar, name)) {
                 if (fe.VerticalAlignment() != mux::VerticalAlignment::Center)

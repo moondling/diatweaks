@@ -5,7 +5,7 @@ A minimal, personal stripped-down fork of [WinDiaTweaks](https://github.com/ziod
 ## Included Tweaks
 
 - **Toolbar**
-  - **Toolbar height** (`Default` or `Short` — `Default` leaves Dia's native height untouched; `Short` sets `32 px` and vertically centers the address text)
+  - **Toolbar height** (`Default` or `Short` — `Default` leaves Dia's native height untouched; `Short` sets `34 px` and vertically centers the address text)
   - **Toolbar in the title bar** (custom title bar / top-tabs integration, sidebar colors)
   - **Address bar** (`Toolbar (Dia)` or `Centered (Arc for Windows)` — keeps the sidebar toggle button in place in the toolbar)
 - **Toolbar Items**
