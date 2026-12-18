@@ -4354,85 +4354,8 @@ static void PutBackArcWinHeaders() {
     t_arcWinHeaders.clear();
 }
 
-static void UpdateArcWinHeaders() {
-    for (auto h : FindNodes(L"WindowDragHeader")) {
-        auto header = Obj<muxc::Grid>(h);
-        if (!header) continue;
-        auto logo = FindByName(header, L"AppMenuButton");
-        if (!logo) continue;
-        ArcWinHeader* s = nullptr;
-        for (auto& x : t_arcWinHeaders)
-            if (x.header.get() == header) s = &x;
-        if (!s) {
-            muxc::StackPanel p;
-            p.Name(L"diatweaksArcWinHeaderLeft");
-            p.Orientation(muxc::Orientation::Horizontal);
-            p.HorizontalAlignment(mux::HorizontalAlignment::Left);
-            p.VerticalAlignment(mux::VerticalAlignment::Center);
-            muxc::Grid::SetColumn(p, 0);
-            muxc::Grid::SetColumnSpan(p, (std::max)(1, (int)header.ColumnDefinitions().Size()));
-            muxc::Grid::SetRow(p, muxc::Grid::GetRow(logo));
-            header.Children().Append(p);
-            t_arcWinHeaders.push_back({winrt::make_weak(header), winrt::make_weak(p)});
-            s = &t_arcWinHeaders.back();
-        }
-        auto panel = s->panel.get();
-        if (!panel) continue;
-        // Right after the logo (Dia draws it 8.8 px in, 32 px wide).
-        double x = 40;
-        try {
-            if (logo.ActualWidth() > 0) x = logo.TransformToVisual(header).TransformPoint({0, 0}).X + logo.ActualWidth();
-        } catch (...) {
-        }
-        if (std::abs(panel.Margin().Left - x) > 0.5) panel.Margin({x, 0, 0, 0});
-        // With more than one profile Dia shows its name in the header's middle column, which starts
-        // where the toggle now sits: move the name past the toggle (as the Arc sidebar header does).
-        auto name = FindByName(header, L"HeaderContentHost");
-        if (name && s->name.get() != name) {
-            if (auto old = s->name.get()) old.Margin(s->nameMargin);
-            s->name = winrt::make_weak(name);
-            s->nameMargin = name.Margin();
-        }
-        if (name) {
-            double colStart = 0;
-            auto defs = header.ColumnDefinitions();
-            int col = muxc::Grid::GetColumn(name);
-            for (int i = 0; i < col && i < (int)defs.Size(); i++) colStart += defs.GetAt(i).ActualWidth();
-            bool anyShown = false;
-            for (auto const& c : panel.Children())
-                if (c.Visibility() == mux::Visibility::Visible) anyShown = true;
-            double end = anyShown && panel.ActualWidth() > 0 ? x + panel.ActualWidth() + 6 : 0;
-            auto m = s->nameMargin;
-            m.Left = (std::max)(m.Left, end - colStart);
-            if (std::abs(name.Margin().Left - m.Left) > 0.5) name.Margin(m);
-        }
-    }
-    t_arcWinHeaders.erase(std::remove_if(t_arcWinHeaders.begin(), t_arcWinHeaders.end(),
-                                         [](const ArcWinHeader& x) { return !x.header.get() || !x.panel.get(); }),
-                          t_arcWinHeaders.end());
-    // Each window's toggle (moved into its strip with the tab's other controls): to the header while the
-    // sidebar is open there, else first in the strip.
-    for (auto& [gh, b] : t_arcWin) {
-        auto bar = b.toolbar.get();
-        if (!bar) continue;
-        mux::FrameworkElement toggle{nullptr};
-        for (auto& m : b.st.moved)
-            if (auto el = m.el.get().try_as<mux::FrameworkElement>(); el && el.Name() == L"SidebarToggleButton") toggle = el;
-        if (!toggle) continue;
-        muxc::Panel want = FindByName(bar, L"diatweaksArcWinLeft").try_as<muxc::Panel>();
-        if (SidebarDocked(bar.XamlRoot()))
-            for (auto& s : t_arcWinHeaders)
-                if (auto p = s.panel.get(); p && p.XamlRoot() == bar.XamlRoot() && ShownOnScreen(p)) want = p;
-        if (!want) continue;
-        auto cur = muxm::VisualTreeHelper::GetParent(toggle).try_as<muxc::Panel>();
-        if (cur == want) continue;
-        if (cur) {
-            uint32_t i;
-            if (cur.Children().IndexOf(toggle, i)) cur.Children().RemoveAt(i);
-        }
-        want.Children().InsertAt(0, toggle);
-    }
-}
+// Kept as a no-op so Centered mode leaves SidebarToggleButton in its normal toolbar spot.
+static void UpdateArcWinHeaders() {}
 
 // The strip lives in the selected tab's own toolbar (NavigationBarContent), over the whole of it, and moves
 // to the next tab's with the controls. In there the controls keep the toolbar's site palette and theme (Dia
@@ -7390,6 +7313,313 @@ static void HookAddressClicks() {
     }
 }
 
+// ---- Bookmark in ⋯ menu: Dia's ☆ button is hidden and its site menu (⋯, a MenuFlyout Dia fills in code)
+// gets a first item that does what ☆ does: pressing the hidden ☆ opens Dia's own bookmark editor.
+static thread_local std::vector<SavedProp> t_bookmarkHidden;
+static thread_local std::vector<winrt::weak_ref<muxc::Button>> t_siteMenuHooked;
+static thread_local std::vector<winrt::weak_ref<muxc::MenuFlyout>> t_siteFlyoutHooked;
+static thread_local winrt::weak_ref<muxc::Button> t_bookmarkToPress;
+
+static muxc::Button BookmarkBeside(const mux::FrameworkElement& siteMenu) {
+    if (auto stack = muxm::VisualTreeHelper::GetParent(siteMenu).try_as<mux::FrameworkElement>())
+        return FindByName(stack, L"BookmarkButton").try_as<muxc::Button>();
+    return nullptr;
+}
+
+static void EndBookmarkPress() {
+    auto& p = t_bookmarkPress;
+    if (!p.star) return;
+    for (auto* s : {&p.minW, &p.maxW, &p.op, &p.hit, &p.margin}) PutBack(*s);
+    p = {};
+    LayoutArcWinSafe([](const ArcWinBar&) { return true; });
+}
+
+static void PressPendingBookmark() {
+    auto bookmark = t_bookmarkToPress.get();
+    t_bookmarkToPress = nullptr;
+    if (!bookmark) return;
+    if (auto q = bookmark.DispatcherQueue())
+        q.TryEnqueue(winrt::Microsoft::UI::Dispatching::DispatcherQueuePriority::Low, [weak = winrt::make_weak(bookmark)] {
+            auto b = weak.get();
+            if (!b) return;
+            EndBookmarkPress();
+            auto& p = t_bookmarkPress;
+            p.star = winrt::make_weak<mux::FrameworkElement>(b);
+            p.minW = SaveProp(b, mux::FrameworkElement::MinWidthProperty());
+            p.maxW = SaveProp(b, mux::FrameworkElement::MaxWidthProperty());
+            p.op = SaveProp(b, mux::UIElement::OpacityProperty());
+            p.hit = SaveProp(b, mux::UIElement::IsHitTestVisibleProperty());
+            p.margin = SaveProp(b, mux::FrameworkElement::MarginProperty());
+            p.since = GetTickCount64();
+            b.MinWidth(0), b.MaxWidth(0), b.Opacity(0), b.IsHitTestVisible(false);
+            if (auto stack = muxm::VisualTreeHelper::GetParent(b).try_as<muxc::StackPanel>()) {
+                double sp = stack.Spacing();
+                if (sp > 0) b.Margin({-sp, 0, 0, 0});
+            }
+            LayoutArcWinSafe([](const ArcWinBar&) { return true; });
+            if (b.Visibility() != mux::Visibility::Visible) b.Visibility(mux::Visibility::Visible);
+            b.UpdateLayout();
+            try {
+                winrt::Microsoft::UI::Xaml::Automation::Peers::ButtonAutomationPeer(b).Invoke();
+                Log("bookmark in menu: ☆ pressed");
+            } catch (winrt::hresult_error const& e) {
+                Log("bookmark in menu: ☆ press failed 0x%08lx", (unsigned long)e.code());
+                EndBookmarkPress();
+            }
+        });
+}
+
+static bool FlyoutOpen(const mux::FrameworkElement& any) {
+    if (!any || !any.XamlRoot()) return false;
+    for (auto popup : muxm::VisualTreeHelper::GetOpenPopupsForXamlRoot(any.XamlRoot()))
+        if (popup.Child().try_as<muxc::FlyoutPresenter>()) return true;
+    return false;
+}
+
+template <class Items>
+static void FillSiteMenu(Items items, const muxc::Button& siteMenu) {
+    for (int32_t i = (int32_t)items.Size() - 1; i >= 0; i--)
+        if (auto fe = items.GetAt(i).template try_as<mux::FrameworkElement>();
+            fe && (fe.Name() == L"diatweaksBookmarkItem" || fe.Name() == L"diatweaksBookmarkSep"))
+            items.RemoveAt(i);
+    if (!BookmarkInMenuOn()) return;
+    auto bookmark = BookmarkBeside(siteMenu);
+    if (!bookmark) return;
+    namespace ap = winrt::Microsoft::UI::Xaml::Automation;
+    muxc::FontIcon icon;
+    icon.FontFamily(muxm::FontFamily(L"Segoe Fluent Icons"));
+    icon.Glyph(L"\xE734");
+    if (auto star = FindByName(bookmark, L"BookmarkButtonIcon").try_as<muxc::FontIcon>()) icon.Glyph(star.Glyph());
+    std::wstring text = ap::AutomationProperties::GetName(bookmark).c_str();
+    if (icon.Glyph() == L"\xE735") text = L"Edit bookmark";
+    else if (text.empty()) text = L"Bookmark this page";
+    muxc::MenuFlyoutItem item;
+    item.Name(L"diatweaksBookmarkItem");
+    item.Text(text);
+    item.Icon(icon);
+    item.Click([weak = winrt::make_weak(bookmark)](auto&&, auto&&) { t_bookmarkToPress = weak; });
+    muxc::MenuFlyoutSeparator sep;
+    sep.Name(L"diatweaksBookmarkSep");
+    items.InsertAt(0, sep);
+    items.InsertAt(0, item);
+}
+
+static void HookSiteMenu(const muxc::Button& siteMenu) {
+    muxc::MenuFlyout flyout = siteMenu.Flyout().try_as<muxc::MenuFlyout>();
+    if (!flyout) flyout = muxc::Primitives::FlyoutBase::GetAttachedFlyout(siteMenu).try_as<muxc::MenuFlyout>();
+    if (flyout) {
+        if (std::any_of(t_siteFlyoutHooked.begin(), t_siteFlyoutHooked.end(), [&](auto& w) { return w.get() == flyout; }))
+            return;
+        t_siteFlyoutHooked.push_back(winrt::make_weak(flyout));
+        Log("bookmark in menu: hooked the site menu's MenuFlyout");
+        flyout.Opened([weakBtn = winrt::make_weak(siteMenu)](wf::IInspectable const& s, auto&&) {
+            auto f = s.try_as<muxc::MenuFlyout>();
+            auto b = weakBtn.get();
+            if (f && b) try { FillSiteMenu(f.Items(), b); } catch (...) {}
+        });
+        flyout.Closed([](auto&&, auto&&) { PressPendingBookmark(); });
+        return;
+    }
+    Log("bookmark in menu: site menu has no flyout property; using the open menu");
+    siteMenu.Click([](wf::IInspectable const& s, auto&&) {
+        auto b = s.try_as<muxc::Button>();
+        if (!b || !b.XamlRoot()) return;
+        auto fill = [weak = winrt::make_weak(b)] {
+            auto b = weak.get();
+            if (!b || !b.XamlRoot()) return;
+            for (auto popup : muxm::VisualTreeHelper::GetOpenPopupsForXamlRoot(b.XamlRoot())) {
+                auto presenter = popup.Child().try_as<muxc::MenuFlyoutPresenter>();
+                if (!presenter) continue;
+                try {
+                    if (auto src = presenter.ItemsSource().try_as<wf::Collections::IVector<muxc::MenuFlyoutItemBase>>())
+                        FillSiteMenu(src, b);
+                    else
+                        FillSiteMenu(presenter.Items(), b);
+                } catch (...) {
+                }
+                popup.Closed([](auto&&, auto&&) { PressPendingBookmark(); });
+            }
+        };
+        if (auto q = b.DispatcherQueue()) q.TryEnqueue(winrt::Microsoft::UI::Dispatching::DispatcherQueuePriority::High, fill);
+    });
+}
+
+static void UpdateBookmarkInMenu() {
+    bool on = BookmarkInMenuOn();
+    if (auto star = t_bookmarkPress.star.get()) {
+        if (!on || (GetTickCount64() - t_bookmarkPress.since > 800 && !FlyoutOpen(star))) EndBookmarkPress();
+    } else if (t_bookmarkPress.star) {
+        t_bookmarkPress = {};
+    }
+    std::vector<mux::FrameworkElement> centered;
+    if (ArcWindowsOn())
+        for (auto& [h, b] : t_arcWin)
+            if (auto source = b.st.source.get())
+                if (auto host = FindByName(source, L"AssistantBarHost"))
+                    if (auto star = FindByName(host, L"BookmarkButton")) centered.push_back(star);
+    auto isCentered = [&](const mux::FrameworkElement& fe) {
+        return std::find(centered.begin(), centered.end(), fe) != centered.end();
+    };
+    bool handedToCentered = false;
+    for (auto it = t_bookmarkHidden.begin(); it != t_bookmarkHidden.end();) {
+        auto el = it->el.get();
+        if (!el || !on || isCentered(el)) {
+            if (el && on && isCentered(el)) handedToCentered = true;
+            PutBack(*it);
+            it = t_bookmarkHidden.erase(it);
+        } else {
+            if (!BookmarkPressing(el) && el.Visibility() != mux::Visibility::Collapsed) el.Visibility(mux::Visibility::Collapsed);
+            ++it;
+        }
+    }
+    if (handedToCentered) LayoutArcWinSafe([](const ArcWinBar&) { return true; });
+    if (!on) return;
+    for (auto h : FindNodes(L"BookmarkButton")) {
+        auto star = Obj<mux::FrameworkElement>(h);
+        if (!star || isCentered(star)) continue;
+        if (std::any_of(t_bookmarkHidden.begin(), t_bookmarkHidden.end(), [&](auto& s) { return s.el.get() == star; }))
+            continue;
+        t_bookmarkHidden.push_back(SaveProp(star, mux::UIElement::VisibilityProperty()));
+        star.Visibility(mux::Visibility::Collapsed);
+    }
+    t_siteMenuHooked.erase(std::remove_if(t_siteMenuHooked.begin(), t_siteMenuHooked.end(), [](auto& w) { return !w.get(); }),
+                           t_siteMenuHooked.end());
+    for (auto h : FindNodes(L"SiteMenuButton")) {
+        auto b = Obj<muxc::Button>(h);
+        if (!b || std::any_of(t_siteMenuHooked.begin(), t_siteMenuHooked.end(), [&](auto& w) { return w.get() == b; }))
+            continue;
+        t_siteMenuHooked.push_back(winrt::make_weak(b));
+        try {
+            HookSiteMenu(b);
+        } catch (...) {
+        }
+    }
+}
+
+// --- Downloads folder button: a folder icon in the downloads list's header, left of Clear, that opens
+// the folder Dia saves downloads to in File Explorer.
+static std::wstring DiaDownloadFolder() {
+    namespace json = winrt::Windows::Data::Json;
+    std::wstring dir;
+    try {
+        auto read = [](const std::wstring& path, json::JsonObject& out) {
+            std::ifstream in(path, std::ios::binary);
+            if (!in) return false;
+            std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            return json::JsonObject::TryParse(winrt::to_hstring(text), out);
+        };
+        auto child = [](const json::JsonObject& o, const wchar_t* key) -> json::JsonObject {
+            if (!o) return nullptr;
+            auto v = o.TryLookup(key);
+            return v && v.ValueType() == json::JsonValueType::Object ? v.GetObject() : nullptr;
+        };
+        std::vector<std::wstring> roots;
+        if (const wchar_t* la = _wgetenv(L"LOCALAPPDATA")) {
+            roots.push_back(std::wstring(la) + L"\\Dia\\User Data");
+            UINT32 n = 0;
+            if (GetCurrentPackageFamilyName(&n, nullptr) == ERROR_INSUFFICIENT_BUFFER && n) {
+                std::wstring fam(n, L'\0');
+                if (GetCurrentPackageFamilyName(&n, fam.data()) == ERROR_SUCCESS) {
+                    fam.resize(wcslen(fam.c_str()));
+                    roots.push_back(std::wstring(la) + L"\\Packages\\" + fam + L"\\LocalCache\\Local\\Dia\\User Data");
+                }
+            }
+        }
+        for (auto& root : roots) {
+            std::wstring profile = L"Default";
+            json::JsonObject state{nullptr};
+            if (read(root + L"\\Local State", state))
+                if (auto p = child(state, L"profile"))
+                    if (auto last = p.TryLookup(L"last_used"); last && last.ValueType() == json::JsonValueType::String &&
+                                                              !last.GetString().empty())
+                        profile = last.GetString();
+            json::JsonObject prefs{nullptr};
+            if (!read(root + L"\\" + profile + L"\\Preferences", prefs)) continue;
+            if (auto d = child(prefs, L"download"))
+                if (auto v = d.TryLookup(L"default_directory"); v && v.ValueType() == json::JsonValueType::String)
+                    dir = v.GetString();
+            break;
+        }
+    } catch (...) {
+    }
+    DWORD attr = dir.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(dir.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        dir.clear();
+        PWSTR p = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &p))) dir = p;
+        CoTaskMemFree(p);
+    }
+    return dir;
+}
+
+static void OpenDownloadFolder() {
+    std::thread([] {
+        HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        std::wstring dir = DiaDownloadFolder();
+        if (!dir.empty()) {
+            auto r = (INT_PTR)ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            Log("downloads folder: opened %ls (%d)", dir.c_str(), (int)r);
+        }
+        if (SUCCEEDED(co)) CoUninitialize();
+    }).detach();
+}
+
+static void UpdateDownloadsFolderButton() {
+    bool on = Engine_TweakOn(L"downloadsFolderButton");
+    for (auto h : FindNodes(L"ClearDownloadsButton")) {
+        auto clear = Obj<muxc::Button>(h);
+        auto header = clear ? muxm::VisualTreeHelper::GetParent(clear).try_as<muxc::Grid>() : nullptr;
+        if (!header) continue;
+        muxc::Button folder{nullptr};
+        for (auto const& c : header.Children())
+            if (auto b = c.try_as<muxc::Button>(); b && b.Name() == L"diatweaksDownloadsFolder") folder = b;
+        if (!on) {
+            uint32_t i;
+            if (folder && header.Children().IndexOf(folder, i)) header.Children().RemoveAt(i);
+            continue;
+        }
+        if (!folder) {
+            folder = muxc::Button();
+            folder.Name(L"diatweaksDownloadsFolder");
+            if (auto style = clear.Style()) folder.Style(style);
+            folder.Padding({0, 0, 0, 0});
+            folder.Width(28);
+            folder.MinWidth(0);
+            folder.VerticalAlignment(mux::VerticalAlignment::Center);
+            folder.HorizontalAlignment(mux::HorizontalAlignment::Right);
+            muxc::FontIcon icon;
+            icon.Glyph(L"\xE838");
+            icon.FontSize(14);
+            folder.Content(icon);
+            muxc::ToolTipService::SetToolTip(folder, box_value(L"Open downloads folder"));
+            mux::Automation::AutomationProperties::SetName(folder, L"Open downloads folder");
+            folder.Click([](auto&&, auto&&) { OpenDownloadFolder(); });
+            header.Children().Append(folder);
+        }
+        int col = (std::max)(0, muxc::Grid::GetColumn(clear) - 1);
+        if (muxc::Grid::GetColumn(folder) != col) muxc::Grid::SetColumn(folder, col);
+        if (muxc::Grid::GetRow(folder) != muxc::Grid::GetRow(clear)) muxc::Grid::SetRow(folder, muxc::Grid::GetRow(clear));
+        double h = clear.ActualHeight() > 0 ? clear.ActualHeight() : 24;
+        if (std::abs(folder.Height() - h) > 0.5 || std::isnan(folder.Height())) folder.Height(h);
+        if (folder.MinHeight() != 0) folder.MinHeight(0);
+        auto radiusOf = [](const muxc::Button& b) {
+            auto r = b.CornerRadius();
+            if (r.TopLeft > 0) return r;
+            if (auto bg = FindByName(b, L"BackgroundRect").try_as<muxc::Border>(); bg && bg.CornerRadius().TopLeft > 0)
+                return bg.CornerRadius();
+            return mux::CornerRadius{4, 4, 4, 4};
+        };
+        auto want = radiusOf(clear);
+        if (folder.CornerRadius() != want) folder.CornerRadius(want);
+        if (auto bg = FindByName(folder, L"BackgroundRect").try_as<muxc::Border>(); bg && bg.CornerRadius() != want) bg.CornerRadius(want);
+        if (auto rg = FindByName(folder, L"RootGrid").try_as<muxc::Grid>(); rg && rg.CornerRadius() != want) rg.CornerRadius(want);
+        mux::Thickness m{0, 0, 2, 0};
+        if (col == muxc::Grid::GetColumn(clear) && clear.Visibility() == mux::Visibility::Visible) m.Right = clear.ActualWidth() + 6;
+        auto cur = folder.Margin();
+        if (cur.Left != m.Left || cur.Right != m.Right || cur.Top != m.Top || cur.Bottom != m.Bottom) folder.Margin(m);
+    }
+}
+
 // ---------------------------------------------------------------- tick
 
 // ---- Chat button: no box behind it at rest in the title bar (Toolbar in the title bar, the Arc URL bar),
@@ -7605,8 +7835,10 @@ bool Ui_Tick() {
             UpdateAddressField();
             UpdateChatButtonHover();
             UpdateLoadingClip();
+            UpdateBookmarkInMenu();
             AlignSidebarHeader();
         }
+        if (tick % 3 == 1) UpdateDownloadsFolderButton();
         if (tick % 5 == 0) {
             stage = "settings";
             ScanForSettings();

@@ -12,6 +12,8 @@ A minimal, personal stripped-down fork of [WinDiaTweaks](https://github.com/ziod
   - **Page loading animation** (`On (Dia)`, `Simplified`, `Off`)
   - **Chat button** (`Icon + Text`, `Icon`, `None`)
   - **Hide sidebar button**
+  - **Bookmark in ⋯ menu**
+  - **Downloads folder button**
 - **Page**
   - **Still New Tab background**
 - **Media Controls**
