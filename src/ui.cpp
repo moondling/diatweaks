@@ -2518,6 +2518,8 @@ static void ReturnMoved(ArcState& st) {
             else if (it->visLocal && it->visLocal != mux::DependencyProperty::UnsetValue())
                 el.SetValue(mux::UIElement::VisibilityProperty(), it->visLocal);
             else el.ClearValue(mux::UIElement::VisibilityProperty());
+        } else if (auto fe = el.try_as<mux::FrameworkElement>(); fe && fe.Name() == L"SidebarToggleButton" && !Engine_TweakOn(L"hideSidebarButton")) {
+            el.ClearValue(mux::UIElement::VisibilityProperty());
         }
         if (auto fe = el.try_as<mux::FrameworkElement>()) {
             PutBack(it->margin);
@@ -8060,6 +8062,7 @@ bool Ui_Tick() {
         // the patch is switched off).
         try {
             UpdateTitleBar();
+            UpdateCaptionsForToolbar();
             HookAddressClicks();
             // (New popovers are hooked as Dia adds them, ScheduleAnchor, and every few ticks by the look pass.)
         } catch (winrt::hresult_error const& e) {
