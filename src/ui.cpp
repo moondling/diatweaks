@@ -7922,22 +7922,6 @@ static void UpdateAddressButtonHover() {
         }
 }
 
-// ---- Peek extension config: writes extension\peek\config.json next to bin\ whenever Peek toggles.
-static void UpdatePeekConfig() {
-    bool on = Engine_TweakOn(L"peek") && !Engine_SafeMode() && !Engine_Disabled();
-    std::wstring json = L"{\"enabled\": " + std::wstring(on ? L"true" : L"false") +
-                        L", \"trigger\": \"pinned\", \"width\": 70, \"height\": 95, \"blur\": false, \"blurRadius\": 0, \"darkness\": 25}\n";
-    static std::wstring written;
-    if (json == written) return;
-    std::wstring dir = Engine_Dir() + L"\\..\\extension\\peek";
-    if (GetFileAttributesW(dir.c_str()) == INVALID_FILE_ATTRIBUTES) return;
-    std::ofstream out(dir + L"\\config.json", std::ios::binary | std::ios::trunc);
-    if (!out) return;
-    out << N(json);
-    written = json;
-    Log("peek: settings written (%s)", on ? "enabled" : "disabled");
-}
-
 // ---- Chat icon on sidebar tabs that have the Chat panel open.
 static thread_local std::map<void*, winrt::weak_ref<muxc::UserControl>> t_chatTabRows;
 static thread_local std::vector<std::pair<winrt::weak_ref<muxc::Grid>, winrt::weak_ref<muxc::FontIcon>>> t_chatTabIcons;
@@ -8093,10 +8077,9 @@ bool Ui_Tick() {
             AlignSidebarHeader();
         }
         if (disabled || tick % 3 == 1) UpdateDownloadsFolderButton();
-        if (disabled) UpdatePeekConfig(), disabledCleanTicks++;
+        if (disabled) disabledCleanTicks++;
         if (tick % 5 == 0) {
             stage = "settings";
-            UpdatePeekConfig();
             ScanForSettings();
             SyncToggles();
             SyncUpdates();
