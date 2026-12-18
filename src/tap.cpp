@@ -110,6 +110,7 @@ static std::vector<Tweak> g_tweaks;
 // Safe mode: Dia crashed twice in a row right after tweaks loaded, so nothing is applied until the
 // user turns tweaks back on from Settings > Patches.
 static bool g_safeMode = false;
+static bool g_disabled = false;
 static void CheckSafeMode();
 static void NoteTweaksForCrashReport();
 static void InstallCrashReport();
@@ -230,7 +231,7 @@ static void LoadConfig() {
 }
 
 static bool TweakOn(const std::wstring& key) {
-    if (g_safeMode) return false;
+    if (g_safeMode || g_disabled) return false;
     for (auto& t : g_tweaks)
         if (t.key == key) return t.enabled;
     return false;
@@ -853,15 +854,15 @@ static VOID CALLBACK TimerProc(HWND, UINT, UINT_PTR, DWORD) {
     // depend on where Ui_Tick has just moved things.
     if (reevaluate) EvaluateThread();
     bool stateChanged = Ui_Tick();
-    g_watchHover = RulesUseState() || TweakOn(L"hideToolbar");
+    g_watchHover = !g_disabled && (RulesUseState() || TweakOn(L"hideToolbar"));
     if (reevaluate) EvaluateThread();
-    else if (stateChanged) EvaluateStateNodes(), Ui_StateApplied();
+    else if (stateChanged && !g_disabled) EvaluateStateNodes(), Ui_StateApplied();
     if (g_dumpPending.exchange(false)) {
         DoDump();
         HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, DT_EVENT_DONE);
         if (ev) SetEvent(ev), CloseHandle(ev);
     }
-    if (++tick % 4 == 0 || reevaluate) Reassert();
+    if (!g_disabled && (++tick % 4 == 0 || reevaluate)) Reassert();
 }
 
 static void EnsureTimerOnThisThread() {
@@ -942,6 +943,8 @@ public:
         static HANDLE attached = CreateEventW(
             nullptr, TRUE, TRUE, (DT_EVENT_ATTACHED + std::to_wstring(GetCurrentProcessId())).c_str());
         CheckSafeMode();
+        g_disabled = GetFileAttributesW((g_dir + L"\\disabled.flag").c_str()) != INVALID_FILE_ATTRIBUTES;
+        if (g_disabled) Log("tweaks disabled (disabled.flag present)");
         CloseHandle(CreateThread(nullptr, 0, StableTimer, nullptr, 0, nullptr));
         LoadConfig();
         CloseHandle(CreateThread(nullptr, 0, CommandThread, nullptr, 0, nullptr));
@@ -988,11 +991,12 @@ public:
                 if (std::find(ch.begin(), ch.end(), el.Handle) == ch.end()) ch.push_back(el.Handle);
             } else if (std::find(g_roots.begin(), g_roots.end(), el.Handle) == g_roots.end())
                 g_roots.push_back(el.Handle);
-            // Its children can be reported before it (e.g. the existing tree, walked when the engine
-            // attaches to a running Dia). Rules that look at ancestors (upN=, parentName=, ancestor=...)
-            // couldn't match them then, so evaluate them again now that this element is known.
-            EvaluateSubtree(el.Handle);
-            if (!name.empty()) Ui_ElementAdded(name);
+            if (!g_disabled) {
+                EvaluateSubtree(el.Handle);
+                if (!name.empty()) Ui_ElementAdded(name);
+            } else if (name == L"advanced") {
+                Ui_ElementAdded(name);
+            }
         } else {
             ++t_treeRevision;
             auto it = g_nodes.find(el.Handle);
@@ -1203,6 +1207,20 @@ void Engine_LeaveSafeMode() {
     DeleteFileW((g_dir + L"\\launch.state").c_str());
     DeleteFileW((g_dir + L"\\crash.state").c_str());
     Log("safe mode off");
+    ApplyConfigNow();
+}
+bool Engine_Disabled() { return g_disabled; }
+void Engine_SetDisabled(bool disabled) {
+    if (g_disabled == disabled) return;
+    g_disabled = disabled;
+    std::wstring flag = g_dir + L"\\disabled.flag";
+    if (disabled) {
+        std::ofstream(flag).put('\n');
+        Log("tweaks disabled (choices remembered)");
+    } else {
+        DeleteFileW(flag.c_str());
+        Log("tweaks re-enabled");
+    }
     ApplyConfigNow();
 }
 

@@ -39,6 +39,8 @@ bool Engine_SafeMode();
 bool Engine_Hover();  // pointer at the top edge (reveal toolbar on hover)
 ULONGLONG Engine_PointerAtTopMs();  // how long the pointer has been at the top edge (0 = not there)
 void Engine_LeaveSafeMode();
+bool Engine_Disabled();
+void Engine_SetDisabled(bool disabled);
 // Live elements on the calling UI thread.
 struct NodeRef {
     InstanceHandle handle;

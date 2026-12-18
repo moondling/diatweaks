@@ -5,9 +5,9 @@ A minimal, personal stripped-down fork of [WinDiaTweaks](https://github.com/ziod
 ## Included Tweaks
 
 - **Toolbar**
-  - **Toolbar height** (`32 px`, `36 px`, `40 px`)
+  - **Toolbar height** (`Default` or `Short` — `Default` leaves Dia's native height untouched; `Short` sets `32 px` and centers Dia's address bar)
   - **Toolbar in the title bar** (custom title bar / top-tabs integration, sidebar colors)
-  - **Address bar** (`Toolbar (Dia)` or `Centered (Arc for Windows)`)
+  - **Address bar** (`Toolbar (Dia)` or `Centered (Arc for Windows)` — keeps the sidebar toggle button in place in the toolbar)
 - **Toolbar Items**
   - **Page loading animation** (`On (Dia)`, `Simplified`, `Off`)
   - **Chat button** (`Icon + Text`, `Icon`, `None`)
@@ -20,12 +20,14 @@ A minimal, personal stripped-down fork of [WinDiaTweaks](https://github.com/ziod
   - **Media Controls** + **Wait for Picture in Picture**
 - **Opening Dia**
   - **Patch Dia however it's opened** (`normalLaunch`)
+- **Disable tweaks**
+  - Pauses all tweaks, restores Dia's default values, and steps out of the UI loop while remembering your enabled tweaks and options for when you re-enable them.
 
-Everything else from upstream WinDiaTweaks (Peek, Tidy Tabs, Profile Emojis, Shortcuts, Floating New Tab / Lightbox, Arc Sidebar URL bar, History Suggestions, Downloads tweaks, Window Material, Square Corners, etc.) has been stripped out to keep the patcher lean.
+Everything else from upstream WinDiaTweaks (Peek, Tidy Tabs, Profile Emojis, Shortcuts, Floating New Tab / Lightbox, Arc Sidebar URL bar, History Suggestions, Window Material, Square Corners, etc.) has been stripped out to keep the patcher lean.
 
 ## Install / Update on Other Machines
 
-Once a release tag (e.g. `v0.1.0`) is pushed, GitHub Actions builds and publishes `WinDiaTweaks.zip` and `install.ps1` automatically:
+Once a release tag is published, GitHub Actions builds `WinDiaTweaks.zip` and `install.ps1` automatically:
 
 ```powershell
 irm https://github.com/moondling/diatweaks/releases/latest/download/install.ps1 | iex
@@ -44,6 +46,6 @@ build.cmd
 To publish a new release:
 
 ```cmd
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.1.1
+git push origin v0.1.1
 ```

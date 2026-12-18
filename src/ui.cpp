@@ -622,7 +622,7 @@ static mux::FrameworkElement Row(const TweakInfo& t) {
             SyncRestartButtons();
         });
         if (choiceSwitch) {
-            box.IsEnabled(!Engine_SafeMode());
+            box.IsEnabled(!Engine_SafeMode() && !Engine_Disabled());
             winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetAutomationId(box, L"patch_" + key);
             winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(box, t.title.empty() ? key : t.title);
             t_choiceSwitches.push_back({key, winrt::make_weak(box)});
@@ -674,7 +674,7 @@ static mux::FrameworkElement Row(const TweakInfo& t) {
             timer.Stop();
             timer.Start();
         });
-        slider.IsEnabled(!Engine_SafeMode());
+        slider.IsEnabled(!Engine_SafeMode() && !Engine_Disabled());
         controls.Children().Append(shown);
         controls.Children().Append(slider);
     } else if (!t.value.empty()) {
@@ -719,8 +719,9 @@ static mux::FrameworkElement Row(const TweakInfo& t) {
     sw.OffContent(box_value(L"Off"));
     winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetAutomationId(sw, L"patch_" + key);
     winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(sw, t.title.empty() ? key : t.title);
-    sw.IsOn(t.enabled && !Engine_SafeMode());
-    sw.IsEnabled(!Engine_SafeMode());
+    bool paused = Engine_SafeMode() || Engine_Disabled();
+    sw.IsOn(t.enabled && !paused);
+    sw.IsEnabled(!paused);
     sw.Toggled([key](wf::IInspectable const& s, auto&&) {
         if (t_syncing) return;
         Engine_SetTweak(key, s.as<muxc::ToggleSwitch>().IsOn(), nullptr);
@@ -1167,6 +1168,14 @@ static mux::FrameworkElement BuildPage(NavHook& hook) {
                        })}));
     }
 
+    if (Engine_Disabled()) {
+        stack.Children().Append(Section(
+            L"Tweaks disabled",
+            {ButtonRow(L"\uE711", L"Tweaks are disabled",
+                       L"Dia is running with its default values. Your choices are remembered.",
+                       L"Enable tweaks", [] { Engine_SetDisabled(false); })}));
+    }
+
     stack.Children().Append(UpdatesSection(hook));
 
     std::vector<std::wstring> order;
@@ -1181,14 +1190,13 @@ static mux::FrameworkElement BuildPage(NavHook& hook) {
 
     stack.Children().Append(Section(
         L"DiaTweaks",
-        {ButtonRow(L"", L"Turn off all patches", L"Dia as it comes.",
-                   L"Turn all off", [] {
-                       std::vector<std::pair<std::wstring, bool>> offs;
-                       for (auto& t : Engine_Tweaks())
-                           if (t.key != L"normalLaunch" && !t.noSwitch) offs.push_back({t.key, false});
-                       Engine_SetMany(offs, {});
-                   }),
-         ButtonRow(L"", L"DiaTweaks (Personal Lite)",
+        {ButtonRow(L"\uE711",
+                   Engine_Disabled() ? L"Enable tweaks" : L"Disable tweaks",
+                   Engine_Disabled() ? L"Restore your previously enabled tweaks."
+                                     : L"Pause all tweaks and restore Dia's defaults, remembering which ones were on.",
+                   Engine_Disabled() ? L"Enable tweaks" : L"Disable tweaks",
+                   [] { Engine_SetDisabled(!Engine_Disabled()); }),
+         ButtonRow(L"\uE946", L"DiaTweaks (Personal Lite)",
                    L"Minimized fork for personal use.",
                    L"Open folder", [] {
                        ShellExecuteW(nullptr, L"open", Engine_Dir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -1203,23 +1211,26 @@ static mux::FrameworkElement BuildPage(NavHook& hook) {
 static void RebuildShownPages();
 static void SyncToggles() {
     static thread_local bool lastSafe = Engine_SafeMode();
-    if (lastSafe != Engine_SafeMode()) {
+    static thread_local bool lastDisabled = Engine_Disabled();
+    if (lastSafe != Engine_SafeMode() || lastDisabled != Engine_Disabled()) {
         lastSafe = Engine_SafeMode();
+        lastDisabled = Engine_Disabled();
         RebuildShownPages();
         return;
     }
+    bool paused = Engine_SafeMode() || Engine_Disabled();
     t_syncing = true;
     for (auto& b : t_toggles)
         if (auto sw = b.sw.get()) {
             bool want = Engine_TweakOn(b.key);
             if (sw.IsOn() != want) sw.IsOn(want);
-            sw.IsEnabled(!Engine_SafeMode());
+            sw.IsEnabled(!paused);
         }
     for (auto& c : t_choiceSwitches)
         if (auto box = c.box.get()) {
             int want = ChoiceIndex(c.key);
             if (box.SelectedIndex() != want) box.SelectedIndex(want);
-            box.IsEnabled(!Engine_SafeMode());
+            box.IsEnabled(!paused);
         }
     SyncRestartButtons();
     t_syncing = false;
@@ -1245,27 +1256,33 @@ static void HookNav(InstanceHandle navH) {
     auto nav = Obj<muxc::NavigationView>(navH);
     if (!nav) return;
 
-    // Already there (e.g. after a config reload)?
+    // Already there? Reuse it so SelectionChanged still gets hooked.
+    muxc::NavigationViewItem item{nullptr};
     for (auto const& it : nav.MenuItems())
-        if (auto fe = it.try_as<mux::FrameworkElement>(); fe && fe.Name() == L"diatweaksPatches") return;
+        if (auto nvi = it.try_as<muxc::NavigationViewItem>(); nvi && nvi.Name() == L"diatweaksPatches") {
+            item = nvi;
+            break;
+        }
 
-    muxc::NavigationViewItem item;
-    item.Name(L"diatweaksPatches");
-    item.Content(box_value(L"Patches"));
-    muxc::FontIcon icon;
-    icon.Glyph(L"");  // puzzle piece
-    item.Icon(icon);
-    item.Tag(box_value(L"patches"));
+    if (!item) {
+        item = muxc::NavigationViewItem();
+        item.Name(L"diatweaksPatches");
+        item.Content(box_value(L"Patches"));
+        muxc::FontIcon icon;
+        icon.Glyph(L"");  // puzzle piece
+        item.Icon(icon);
+        item.Tag(box_value(L"patches"));
 
-    try {
-        auto items = nav.MenuItems();
-        uint32_t at = items.Size();
-        for (uint32_t i = 0; i < items.Size(); i++)
-            if (auto fe = items.GetAt(i).try_as<mux::FrameworkElement>(); fe && fe.Name() == L"advanced") at = i + 1;
-        items.InsertAt(at, item);
-    } catch (winrt::hresult_error const& e) {
-        Log("Patches: can't add to Settings menu (0x%08lx)", (unsigned long)e.code());
-        return;
+        try {
+            auto items = nav.MenuItems();
+            uint32_t at = items.Size();
+            for (uint32_t i = 0; i < items.Size(); i++)
+                if (auto fe = items.GetAt(i).try_as<mux::FrameworkElement>(); fe && fe.Name() == L"advanced") at = i + 1;
+            items.InsertAt(at, item);
+        } catch (winrt::hresult_error const& e) {
+            Log("Patches: can't add to Settings menu (0x%08lx)", (unsigned long)e.code());
+            return;
+        }
     }
 
     NavHook hook;
@@ -3680,14 +3697,8 @@ static void ScheduleSettingsScan() {
 static void ScheduleTitleBar();
 static void ScheduleNewTabEffect();
 void Ui_ElementAdded(const std::wstring& name) {
-    // Inject "Patches" into Dia's Settings sidebar before its first frame is drawn (no 500 ms pop-in).
-    if (name == L"advanced") {
-        try {
-            ScanForSettings();
-        } catch (...) {
-        }
-        ScheduleSettingsScan();
-    }
+    // Inject "Patches" into Dia's Settings sidebar on the next frame (never mutate MenuItems synchronously inside OnVisualTreeChange).
+    if (name == L"advanced") ScheduleSettingsScan();
     // A tab's toolbar arrives at Dia's 40 px: thin it (Arc URL bar) before its first frame, or the page under it
     // is drawn 4 px lower for a frame and jumps back.
     if (name == L"NavigationChromeHost" || name == L"NavigationBarHost" || name == L"VariantHost") try {
@@ -4981,11 +4992,7 @@ static void RemoveTopTabInset(TitleBarState& st, const mux::FrameworkElement& st
 }
 
 static double ToolbarHeightChoice() {
-    auto value = Engine_TweakValue(L"toolbarHeight");
-    if (value == L"32") return 32;
-    if (value == L"36") return 36;
-    if (value == L"40") return 40;
-    return 36;
+    return Engine_TweakOn(L"toolbarHeight") ? 32 : 36;
 }
 
 static void CompactTitleBar(TitleBarState& st) {
@@ -6269,7 +6276,7 @@ static double NowMs() {
 // The toolbar's pane row is outside what the rules reach. Use the selected height for the slide too,
 // before a newly opened tab has completed layout.
 static double RequestedPaneHeight() {
-    return ToolbarHeightChoice();
+    return Engine_TweakOn(L"toolbarHeight") ? 32 : 0;
 }
 
 static double BarHeight(BarAnim& a) {
@@ -6289,6 +6296,58 @@ struct ThinRow {
 };
 static thread_local std::map<void*, ThinRow> t_thinRows;
 
+// When Short (32 px) toolbar is on below the title bar with Dia's address bar, zero out Dia's downward
+// TranslateTransform on AddressRichEditBox and vertically center the address hosts so the text sits dead center.
+static thread_local std::vector<SavedProp> t_shortAddrSaved;
+
+static void ShortAddrSet(const mux::FrameworkElement& o, const mux::DependencyProperty& dp, const wf::IInspectable& v) {
+    if (!o) return;
+    bool known = false;
+    for (auto& s : t_shortAddrSaved)
+        if (s.el.get() == o && s.dp == dp) { known = true; break; }
+    if (!known) t_shortAddrSaved.push_back(SaveProp(o, dp));
+    o.SetValue(dp, v);
+}
+
+static void UpdateShortAddressCentering() {
+    bool on = Engine_TweakOn(L"toolbarHeight") && !Engine_TweakOn(L"arcUrlBar") && !TitleBarMoveOn();
+    if (!on) {
+        for (auto& s : t_shortAddrSaved) PutBack(s);
+        t_shortAddrSaved.clear();
+        return;
+    }
+    t_shortAddrSaved.erase(std::remove_if(t_shortAddrSaved.begin(), t_shortAddrSaved.end(),
+                                          [](const SavedProp& s) { return !s.el.get(); }),
+                           t_shortAddrSaved.end());
+    for (auto h : FindNodes(L"NavigationBarHost")) {
+        auto bar = Obj<mux::FrameworkElement>(h);
+        if (!bar) continue;
+        for (auto name : {L"AssistantBarHost", L"AssistantBar", L"TitleGrid", L"UrlBarHitTarget"}) {
+            if (auto fe = FindByName(bar, name)) {
+                if (fe.VerticalAlignment() != mux::VerticalAlignment::Center)
+                    ShortAddrSet(fe, mux::FrameworkElement::VerticalAlignmentProperty(),
+                                 winrt::box_value(mux::VerticalAlignment::Center));
+                auto m = fe.Margin();
+                if (m.Top != 0 || m.Bottom != 0)
+                    ShortAddrSet(fe, mux::FrameworkElement::MarginProperty(),
+                                 winrt::box_value(mux::Thickness{m.Left, 0, m.Right, 0}));
+            }
+        }
+        if (auto editor = FindByName(bar, L"AddressRichEditBox")) {
+            if (editor.VerticalAlignment() != mux::VerticalAlignment::Center)
+                ShortAddrSet(editor, mux::FrameworkElement::VerticalAlignmentProperty(),
+                             winrt::box_value(mux::VerticalAlignment::Center));
+            if (auto offset = editor.RenderTransform().try_as<muxm::TranslateTransform>();
+                offset && std::abs(offset.Y()) > 0.1) {
+                muxm::TranslateTransform centered;
+                centered.X(offset.X());
+                centered.Y(0);
+                ShortAddrSet(editor, mux::UIElement::RenderTransformProperty(), centered);
+            }
+        }
+    }
+}
+
 static void UpdateThinToolbar() {
     double height = RequestedPaneHeight();
     for (auto it = t_thinRows.begin(); it != t_thinRows.end();) {
@@ -6305,7 +6364,10 @@ static void UpdateThinToolbar() {
         }
         it = t_thinRows.erase(it);
     }
-    if (!height) return;
+    if (!height) {
+        UpdateShortAddressCentering();
+        return;
+    }
     for (auto h : FindNodes(L"NavigationChromeHost")) {
         auto grid = Obj<muxc::Grid>(h);
         if (!grid || grid.RowDefinitions().Size() == 0) continue;
@@ -6336,6 +6398,7 @@ static void UpdateThinToolbar() {
             state.changing = false;
         }
     }
+    UpdateShortAddressCentering();
 }
 
 // settled: fit the page to the window. Otherwise keep the page at its full (hidden-toolbar) height so
@@ -7622,8 +7685,8 @@ static void UpdateDownloadsFolderButton() {
         int col = (std::max)(0, muxc::Grid::GetColumn(clear) - 1);
         if (muxc::Grid::GetColumn(folder) != col) muxc::Grid::SetColumn(folder, col);
         if (muxc::Grid::GetRow(folder) != muxc::Grid::GetRow(clear)) muxc::Grid::SetRow(folder, muxc::Grid::GetRow(clear));
-        double h = clear.ActualHeight() > 0 ? clear.ActualHeight() : 24;
-        if (std::abs(folder.Height() - h) > 0.5 || std::isnan(folder.Height())) folder.Height(h);
+        double btnH = clear.ActualHeight() > 0 ? clear.ActualHeight() : 24;
+        if (std::abs(folder.Height() - btnH) > 0.5 || std::isnan(folder.Height())) folder.Height(btnH);
         if (folder.MinHeight() != 0) folder.MinHeight(0);
         auto radiusOf = [](const muxc::Button& b) {
             auto r = b.CornerRadius();
@@ -7824,7 +7887,20 @@ bool Ui_Tick() {
     }
     bool changed = false;
     const char* stage = "states";  // which step failed, for the log
+    static thread_local bool cleanedDisabled = false;
+    bool disabled = Engine_Disabled();
+    if (!disabled) cleanedDisabled = false;
     try {
+        if (disabled && cleanedDisabled) {
+            if (tick % 5 == 0) {
+                stage = "settings";
+                ScanForSettings();
+                SyncToggles();
+                SyncUpdates();
+                RunProbe();
+            }
+            return false;
+        }
         if (tick % 2 == 0) changed = UpdateStates();
         UpdateAddressWheelHook();
         stage = "arc";
@@ -7832,6 +7908,7 @@ bool Ui_Tick() {
         stage = "startPages";
         StyleStartPages();
         UpdateNewTabEffect();
+        UpdateThinToolbar();
         UpdateAddressButtonHover();
         stage = "titleBar";
         // Guarded on its own: a failure here must not skip the rest of the tick (settings among them, where
@@ -7852,7 +7929,7 @@ bool Ui_Tick() {
             HookCommandBarPopovers();  // (Arc mode hooks them already)
         stage = "media";
         Media_Tick();
-        if (tick % 3 == 0) {
+        if (disabled || tick % 3 == 0) {
             stage = "look";
             UpdateToolbarLook();
             UpdateAddressField();
@@ -7861,7 +7938,8 @@ bool Ui_Tick() {
             UpdateBookmarkInMenu();
             AlignSidebarHeader();
         }
-        if (tick % 3 == 1) UpdateDownloadsFolderButton();
+        if (disabled || tick % 3 == 1) UpdateDownloadsFolderButton();
+        if (disabled) cleanedDisabled = true;
         if (tick % 5 == 0) {
             stage = "settings";
             ScanForSettings();
