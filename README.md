@@ -21,7 +21,17 @@ A minimal, personal stripped-down fork of [WinDiaTweaks](https://github.com/ziod
 
 Everything else from upstream WinDiaTweaks (Peek, Tidy Tabs, Profile Emojis, Shortcuts, Floating New Tab / Lightbox, Arc Sidebar URL bar, History Suggestions, Downloads tweaks, Window Material, Square Corners, etc.) has been stripped out to keep the patcher lean.
 
-## Build
+## Install / Update on Other Machines
+
+Once a release tag (e.g. `v0.1.0`) is pushed, GitHub Actions builds and publishes `WinDiaTweaks.zip` and `install.ps1` automatically:
+
+```powershell
+irm https://github.com/moondling/diatweaks/releases/latest/download/install.ps1 | iex
+```
+
+From inside Dia, **Settings > Patches > Updates** checks `moondling/diatweaks` and offers a one-click **Update** button (or run `diatweaks update`).
+
+## Build & Release
 
 Requires Visual Studio 2022 (or Build Tools) with the C++ workload and Windows 10/11 SDK:
 
@@ -29,4 +39,9 @@ Requires Visual Studio 2022 (or Build Tools) with the C++ workload and Windows 1
 build.cmd
 ```
 
-Produces `bin\DiaTweaksTap.dll`, `bin\diatweaks.exe`, and `bin\DiaLauncher.exe`.
+To publish a new release:
+
+```cmd
+git tag v0.1.0
+git push origin v0.1.0
+```

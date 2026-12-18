@@ -1,0 +1,56 @@
+name: Release
+
+# Push a tag like v0.1.0 to publish a release: builds WinDiaTweaks.zip (prebuilt, no Visual Studio
+# needed on other machines) and publishes it so Settings > Patches > Updates can one-click update.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build again (replaces its WinDiaTweaks.zip)
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+      WDT_WINMD: nuget
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          fetch-depth: 0
+
+      - name: Test media state
+        shell: cmd
+        run: call build.cmd test-media
+
+      - name: Build
+        shell: cmd
+        run: |
+          set "WDT_VERSION=%TAG%"
+          call build.cmd
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $files = New-Item -ItemType Directory -Force dist/files
+          Copy-Item bin/diatweaks.exe, bin/DiaLauncher.exe, bin/DiaTweaksTap.dll, tweaks.conf, uninstall.cmd, LICENSE $files
+          Compress-Archive -Path "$files/*" -DestinationPath dist/WinDiaTweaks.zip -Force
+          Copy-Item scripts/install.ps1 dist/install.ps1
+          & bin/diatweaks.exe version
+
+      - name: Publish
+        shell: bash
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/WinDiaTweaks.zip dist/install.ps1 --clobber
+          else
+            gh release create "$TAG" dist/WinDiaTweaks.zip dist/install.ps1 --verify-tag --title "$TAG" --generate-notes
+          fi

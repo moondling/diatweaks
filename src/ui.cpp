@@ -489,30 +489,7 @@ static void SyncRestartButtons() {
         if (auto b = r.button.get())
             b.Visibility(Engine_NeedsRestart(r.key) ? mux::Visibility::Visible : mux::Visibility::Collapsed);
 }
-static bool RunToolWindow(const std::wstring& args, bool hidden = false) {
-    SIZE_T size = 0;
-    InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
-    std::vector<char> attrs(size);
-    auto list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrs.data());
-    InitializeProcThreadAttributeList(list, 1, 0, &size);
-    DWORD policy = PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_ENABLE_PROCESS_TREE;
-    bool haveAttr = UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY, &policy, sizeof(policy),
-                                              nullptr, nullptr);
-    STARTUPINFOEXW si{};
-    si.StartupInfo.cb = sizeof(si);
-    if (haveAttr) si.lpAttributeList = list;
-    std::wstring exe = hidden ? Engine_Dir() + L"\\DiaLauncher.exe" : Engine_Dir() + L"\\diatweaks.exe";
-    std::wstring cmd = L"\"" + exe + L"\" " + (hidden ? args : L"detach " + args);
-    PROCESS_INFORMATION pi{};
-    BOOL ok = CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE,
-                             CREATE_NO_WINDOW | (haveAttr ? EXTENDED_STARTUPINFO_PRESENT : 0), nullptr,
-                             Engine_Dir().c_str(), &si.StartupInfo, &pi);
-    DeleteProcThreadAttributeList(list);
-    if (!ok) return false;
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return true;
-}
+static bool RunToolWindow(const std::wstring& args, bool hidden = false);
 
 // A tweak whose choices include "off" is switched by its drop-down alone (no On/Off switch).
 static bool ChoiceIsSwitch(const TweakInfo& t) {
@@ -810,6 +787,348 @@ static mux::FrameworkElement ButtonRow(const wchar_t* glyph, const std::wstring&
     return row;
 }
 
+// ---- Updates: newest Dia and diatweaks (moondling/diatweaks).
+struct UpdateState {
+    std::map<std::string, std::wstring> found;
+    bool checking = false, checked = false;
+    std::wstring when;
+};
+static std::mutex g_updMx;
+static UpdateState g_upd;
+static std::atomic<int> g_updGen{0};
+static std::atomic<ULONGLONG> g_nextAutoCheck{0};
+
+static std::wstring FromUtf8(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    std::wstring w(n, 0);
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
+    return w;
+}
+
+static std::wstring ToolPath() { return Engine_Dir() + L"\\diatweaks.exe"; }
+
+static std::string ToolOutput(const std::wstring& args) {
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE rd = nullptr, wr = nullptr;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return {};
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+    std::vector<char> attrs(size);
+    auto list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrs.data());
+    InitializeProcThreadAttributeList(list, 1, 0, &size);
+    UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &wr, sizeof(wr), nullptr, nullptr);
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb = sizeof(si);
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdOutput = wr;
+    si.StartupInfo.hStdError = wr;
+    si.lpAttributeList = list;
+    std::wstring exe = ToolPath(), cmd = L"\"" + exe + L"\" " + args;
+    PROCESS_INFORMATION pi{};
+    BOOL ok = CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                             nullptr, Engine_Dir().c_str(), &si.StartupInfo, &pi);
+    DeleteProcThreadAttributeList(list);
+    CloseHandle(wr);
+    if (!ok) {
+        Log("updates: can't run diatweaks.exe (%lu)", GetLastError());
+        CloseHandle(rd);
+        return {};
+    }
+    HANDLE watch = nullptr;
+    if (DuplicateHandle(GetCurrentProcess(), pi.hProcess, GetCurrentProcess(), &watch, 0, FALSE, DUPLICATE_SAME_ACCESS))
+        std::thread([watch] {
+            if (WaitForSingleObject(watch, 90000) == WAIT_TIMEOUT) TerminateProcess(watch, 1);
+            CloseHandle(watch);
+        }).detach();
+    std::string out;
+    char buf[4096];
+    DWORD n = 0;
+    while (ReadFile(rd, buf, sizeof(buf), &n, nullptr) && n) out.append(buf, n);
+    CloseHandle(rd);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return out;
+}
+
+static void StartUpdateCheck() {
+    {
+        std::lock_guard<std::mutex> lk(g_updMx);
+        if (g_upd.checking) return;
+        g_upd.checking = true;
+    }
+    g_updGen++;
+    std::thread([] {
+        std::map<std::string, std::wstring> found;
+        std::istringstream in(ToolOutput(L"check"));
+        std::string line;
+        while (std::getline(in, line)) {
+            size_t eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            std::string v;
+            for (size_t i = eq + 1; i < line.size(); i++) {
+                if (line[i] == '\\' && i + 1 < line.size()) {
+                    char c = line[++i];
+                    v += c == 'n' ? '\n' : c;
+                } else if (line[i] != '\r') {
+                    v += line[i];
+                }
+            }
+            found[line.substr(0, eq)] = FromUtf8(v);
+        }
+        SYSTEMTIME t;
+        GetLocalTime(&t);
+        wchar_t when[16];
+        swprintf(when, 16, L"%02u:%02u", t.wHour, t.wMinute);
+        {
+            std::lock_guard<std::mutex> lk(g_updMx);
+            g_upd.found = found;
+            g_upd.checking = false;
+            g_upd.checked = true;
+            g_upd.when = when;
+        }
+        Log("updates: Dia %s -> %s, diatweaks %s -> %s", N(found["dia.installed"]).c_str(),
+            N(found["dia.latest"]).c_str(), N(found["tweaks.installed"]).c_str(), N(found["tweaks.latest"]).c_str());
+        g_updGen++;
+    }).detach();
+}
+
+static UpdateState UpdateSnapshot() {
+    std::lock_guard<std::mutex> lk(g_updMx);
+    return g_upd;
+}
+
+static void MaybeAutoCheck() {
+    if (!Engine_TweakOn(L"checkForUpdates") || Engine_SafeMode()) return;
+    ULONGLONG now = GetTickCount64(), next = g_nextAutoCheck;
+    if (next == 0) {
+        g_nextAutoCheck.compare_exchange_strong(next, now + 20000);
+        return;
+    }
+    if (now >= next && g_nextAutoCheck.compare_exchange_strong(next, now + 6ull * 3600 * 1000)) StartUpdateCheck();
+}
+
+static bool RunToolWindow(const std::wstring& args, bool hidden) {
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+    std::vector<char> attrs(size);
+    auto list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrs.data());
+    InitializeProcThreadAttributeList(list, 1, 0, &size);
+    DWORD policy = PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_ENABLE_PROCESS_TREE;
+    bool haveAttr = UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY, &policy, sizeof(policy),
+                                              nullptr, nullptr);
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb = sizeof(si);
+    if (haveAttr) si.lpAttributeList = list;
+    std::wstring exe = hidden ? Engine_Dir() + L"\\DiaLauncher.exe" : ToolPath();
+    std::wstring cmd = L"\"" + exe + L"\" " + (hidden ? args : L"detach " + args);
+    PROCESS_INFORMATION pi{};
+    BOOL ok = CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE,
+                             CREATE_NO_WINDOW | (haveAttr ? EXTENDED_STARTUPINFO_PRESENT : 0), nullptr,
+                             Engine_Dir().c_str(), &si.StartupInfo, &pi);
+    DeleteProcThreadAttributeList(list);
+    if (!ok) {
+        Log("updates: can't start diatweaks %s (%lu)", N(args).c_str(), GetLastError());
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+static void OpenUrl(const std::wstring& url) {
+    if (!url.empty()) ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+static std::wstring PlainNotes(const std::wstring& md) {
+    std::wistringstream in(md);
+    std::wstring line, out;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == L'\r') line.pop_back();
+        if (!line.empty() && line.back() == L'\\') line.pop_back();
+        size_t a = line.find_first_not_of(L" \t");
+        if (a != std::wstring::npos && (line[a] == L'<' || line[a] == L'|' || line.compare(a, 2, L"![") == 0 ||
+                                        line.compare(a, 3, L"```") == 0))
+            continue;
+        if (a != std::wstring::npos && line[a] == L'#') {
+            size_t text = line.find_first_not_of(L"# \t", a);
+            line = text == std::wstring::npos ? L"" : line.substr(text);
+        } else if (a != std::wstring::npos && (line.compare(a, 2, L"- ") == 0 || line.compare(a, 2, L"* ") == 0))
+            line = line.substr(0, a) + L"\u2022 " + line.substr(a + 2);
+        std::wstring clean;
+        for (size_t i = 0; i < line.size(); i++) {
+            if (line.compare(i, 2, L"**") == 0) { i++; continue; }
+            if (line[i] == L'`') continue;
+            if (line[i] == L'[') {
+                size_t close = line.find(L"](", i), end = close == std::wstring::npos ? close : line.find(L')', close);
+                if (end != std::wstring::npos) {
+                    clean += line.substr(i + 1, close - i - 1);
+                    i = end;
+                    continue;
+                }
+            }
+            clean += line[i];
+        }
+        if (clean.empty() && (out.empty() || out.size() >= 2 && out.compare(out.size() - 2, 2, L"\n\n") == 0)) continue;
+        out += clean + L"\n";
+    }
+    while (!out.empty() && out.back() == L'\n') out.pop_back();
+    return out;
+}
+
+static mux::FrameworkElement UpdateRow(const wchar_t* glyph, const std::wstring& title, const std::wstring& desc,
+                                       const std::wstring& button, std::function<void()> onClick, bool accent = false) {
+    auto row = ButtonRow(glyph, title, desc, button.empty() ? L"-" : button, onClick).as<muxc::Grid>();
+    auto b = row.Children().GetAt(row.Children().Size() - 1).as<muxc::Button>();
+    if (button.empty()) row.Children().RemoveAtEnd();
+    else if (accent)
+        if (auto style = Resource(L"AccentButtonStyle").try_as<mux::Style>()) b.Style(style);
+    return row;
+}
+
+static void FillUpdates(muxc::Border host) {
+    const int generation = g_updGen;
+    UpdateState u = UpdateSnapshot();
+    auto get = [&](const char* k) { return u.found.count(k) ? u.found[k] : std::wstring(); };
+    std::vector<mux::FrameworkElement> rows;
+    bool noAnswer = u.checked && get("tweaks.installed").empty();
+    auto starting = [](const std::wstring& args) {
+        return [args] {
+            if (!RunToolWindow(args)) return;
+            std::lock_guard<std::mutex> lk(g_updMx);
+            g_upd.found["busy"] = args;
+            g_updGen++;
+        };
+    };
+    bool busy = !get("busy").empty();
+    bool diaNew = get("dia.available") == L"1", tweaksNew = get("tweaks.available") == L"1";
+    if (diaNew && tweaksNew)
+        rows.push_back(UpdateRow(L"\uE896", L"Dia and diatweaks both have updates",
+                                 L"Dia restarts to install them.",
+                                 busy ? L"Updating..." : L"Update both", starting(L"update"), true));
+    std::wstring diaDesc, diaButton = L"Changelog";
+    std::function<void()> diaClick = [] { OpenUrl(L"https://www.diabrowser.com/changelog"); };
+    if (!u.checked) diaDesc = u.checking ? L"Checking for updates..." : L"Not checked yet.";
+    else if (noAnswer) diaDesc = L"Couldn't check: diatweaks.exe didn't answer. See tap.log.";
+    else if (get("dia.installed").empty()) diaDesc = L"Couldn't find Dia's version: " + get("dia.error") + L".";
+    else if (diaNew) {
+        diaDesc = L"Dia " + get("dia.latest") + L" is available.";
+        diaButton = busy ? L"Updating..." : L"Update Dia";
+        diaClick = starting(L"update dia");
+    } else if (get("dia.latest").empty())
+        diaDesc = L"Version " + get("dia.installed") + L". Couldn't check for a newer one: " + get("dia.error") + L".";
+    else diaDesc = L"Version " + get("dia.installed") + L". Up to date.";
+    rows.push_back(UpdateRow(L"\uE774", L"Dia", diaDesc, diaButton, diaClick, diaNew && !busy));
+
+    std::wstring have = get("tweaks.installed"), latest = get("tweaks.latest"), url = get("tweaks.url");
+    std::wstring twDesc, twButton = L"Release notes";
+    std::function<void()> twClick = [url] { OpenUrl(url.empty() ? L"https://github.com/moondling/diatweaks/releases" : url); };
+    if (!u.checked) twDesc = u.checking ? L"Checking for updates..." : L"Not checked yet.";
+    else if (noAnswer) twDesc = L"Couldn't check.";
+    else if (!get("tweaks.dev").empty())
+        twDesc = L"Development build " + have + L" (" + get("tweaks.dev") + L").";
+    else if (tweaksNew) {
+        twDesc = L"diatweaks " + latest + L" is available.";
+        twButton = busy ? L"Updating..." : L"Update";
+        twClick = starting(L"update tweaks");
+    } else if (latest.empty())
+        twDesc = L"Version " + have + L". " +
+                 (get("tweaks.error") == L"no releases yet" ? std::wstring(L"No releases published yet.")
+                                                            : L"Couldn't check for a newer one: " + get("tweaks.error") + L".");
+    else twDesc = L"Version " + have + L". Up to date.";
+    auto twRow = UpdateRow(L"\uE945", L"diatweaks", twDesc, twButton, twClick, tweaksNew && !busy);
+    std::wstring notes = PlainNotes(get("tweaks.notes"));
+    if (!notes.empty()) {
+        muxc::StackPanel withNotes;
+        withNotes.Children().Append(twRow);
+        muxc::StackPanel box;
+        box.Padding({40, 0, 12, 12});
+        box.Spacing(4);
+        muxc::TextBlock head;
+        head.Text((tweaksNew ? L"What's new in " : L"What's new in diatweaks ") + latest);
+        head.FontSize(12);
+        head.FontWeight(winrt::Microsoft::UI::Text::FontWeights::SemiBold());
+        box.Children().Append(head);
+        muxc::TextBlock body;
+        body.Text(notes);
+        body.FontSize(12);
+        body.TextWrapping(mux::TextWrapping::Wrap);
+        body.MaxLines(16);
+        body.TextTrimming(mux::TextTrimming::CharacterEllipsis);
+        body.IsTextSelectionEnabled(true);
+        body.Foreground(BrushRes(L"TextFillColorSecondaryBrush", Rgba(0xc5, 0xc5, 0xc5)));
+        box.Children().Append(body);
+        withNotes.Children().Append(box);
+        rows.push_back(withNotes);
+    } else {
+        rows.push_back(twRow);
+    }
+    for (auto& t : Engine_Tweaks())
+        if (t.key == L"checkForUpdates") rows.push_back(Row(t));
+    std::wstring when = u.checking ? L"Checking..." : u.checked ? L"Last checked at " + u.when + L"." : L"Not checked yet.";
+    auto check = UpdateRow(L"\uE895", L"Check for updates", when, L"Check now", [] { StartUpdateCheck(); });
+    if (u.checking) check.as<muxc::Grid>().Children().GetAt(2).as<muxc::Button>().IsEnabled(false);
+    rows.push_back(check);
+
+    muxc::StackPanel list;
+    for (size_t i = 0; i < rows.size(); i++) {
+        if (i) {
+            muxc::Border line;
+            line.Height(1);
+            line.Background(t_card.border);
+            list.Children().Append(line);
+        }
+        list.Children().Append(rows[i]);
+    }
+    host.Child(list);
+    host.Tag(box_value(generation));
+}
+
+static mux::FrameworkElement UpdatesSection(NavHook& hook) {
+    muxc::Border host;
+    hook.updatesHost = host;
+    {
+        std::lock_guard<std::mutex> lk(g_updMx);
+        g_upd.found.erase("busy");
+    }
+    UpdateState u = UpdateSnapshot();
+    if (!u.checked && !u.checking) StartUpdateCheck();
+    FillUpdates(host);
+    return Section(L"Updates", {host});
+}
+
+static void SyncUpdates() {
+    MaybeAutoCheck();
+    int gen = g_updGen;
+    for (auto& h : t_navs) {
+        if (!h.updatesHost || unbox_value_or<int>(h.updatesHost.Tag(), -1) == gen) continue;
+        auto nav = h.nav.get();
+        if (!nav || !h.page || nav.Content() != h.page) continue;
+        try {
+            FillUpdates(h.updatesHost);
+        } catch (...) {
+            Log("updates: can't redraw the Updates section");
+            h.updatesHost.Tag(box_value(gen));
+        }
+    }
+    UpdateState u = UpdateSnapshot();
+    int count = (u.found["dia.available"] == L"1") + (u.found["tweaks.available"] == L"1");
+    for (auto& h : t_navs) {
+        if (!h.item) continue;
+        try {
+            auto badge = h.item.InfoBadge();
+            if (!count && badge) h.item.InfoBadge(nullptr);
+            else if (count && (!badge || badge.Value() != count)) {
+                muxc::InfoBadge b;
+                b.Value(count);
+                h.item.InfoBadge(b);
+            }
+        } catch (...) {
+        }
+    }
+}
+
 static mux::FrameworkElement BuildPage(NavHook& hook) {
     EnsureCardLook();
     t_toggles.clear();
@@ -848,9 +1167,12 @@ static mux::FrameworkElement BuildPage(NavHook& hook) {
                        })}));
     }
 
+    stack.Children().Append(UpdatesSection(hook));
+
     std::vector<std::wstring> order;
     std::map<std::wstring, std::vector<mux::FrameworkElement>> sections;
     for (auto& t : Engine_Tweaks()) {
+        if (t.key == L"checkForUpdates") continue;  // shown inside Updates section
         std::wstring s = t.section.empty() ? L"Other" : t.section;
         if (!sections.count(s)) order.push_back(s);
         sections[s].push_back(Row(t));
@@ -7289,6 +7611,7 @@ bool Ui_Tick() {
             stage = "settings";
             ScanForSettings();
             SyncToggles();
+            SyncUpdates();
             RunProbe();
         }
     } catch (winrt::hresult_error const& e) {
