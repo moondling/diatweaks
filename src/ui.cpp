@@ -3662,9 +3662,32 @@ static void ScheduleAnchor() {
     });
 }
 
+static thread_local bool t_settingsPending = false;
+static thread_local winrt::event_token t_settingsToken{};
+static void ScheduleSettingsScan() {
+    if (t_settingsPending) return;
+    t_settingsPending = true;
+    t_settingsToken = muxm::CompositionTarget::Rendering([](auto&&, auto&&) {
+        muxm::CompositionTarget::Rendering(t_settingsToken);
+        t_settingsPending = false;
+        try {
+            ScanForSettings();
+        } catch (...) {
+        }
+    });
+}
+
 static void ScheduleTitleBar();
 static void ScheduleNewTabEffect();
 void Ui_ElementAdded(const std::wstring& name) {
+    // Inject "Patches" into Dia's Settings sidebar before its first frame is drawn (no 500 ms pop-in).
+    if (name == L"advanced") {
+        try {
+            ScanForSettings();
+        } catch (...) {
+        }
+        ScheduleSettingsScan();
+    }
     // A tab's toolbar arrives at Dia's 40 px: thin it (Arc URL bar) before its first frame, or the page under it
     // is drawn 4 px lower for a frame and jumps back.
     if (name == L"NavigationChromeHost" || name == L"NavigationBarHost" || name == L"VariantHost") try {
