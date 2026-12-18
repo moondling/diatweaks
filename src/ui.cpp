@@ -5036,8 +5036,8 @@ static void CompactTitleBar(TitleBarState& st) {
     auto bar = st.bar.get();
     if (!bar) { RestoreTitleCompact(st); return; }
     double height = ToolbarHeightChoice();
-    // Match the compact toolbar in its native pane, with two pixels above and below.
-    double controlHeight = (std::min)(32.0, height - 4);
+    // Match the compact toolbar in its native pane (1 px above and below at 34 px so 32 px buttons aren't clipped).
+    double controlHeight = (std::min)(32.0, height - 2);
     double hoverHeight = controlHeight;
     auto row = st.host.RowDefinitions().GetAt(0);
     if (row.MinHeight() > height) row.MinHeight(height);
@@ -6023,7 +6023,8 @@ static void AlignSidebarHeader() {
             if (!b) continue;
             auto nm = std::wstring_view(b.Name());
             bool arcHeaderToggle = nm == L"diatweaksArcWinHeaderLeft";
-            if (!(b.try_as<muxc::Button>() || nm == L"HeaderContentHost" || arcHeaderToggle) ||
+            if (!(b.try_as<muxc::Button>() || nm == L"HeaderContentHost" || nm == L"OverflowButtonHost" ||
+                  arcHeaderToggle) ||
                 (!arcHeaderToggle && nm.rfind(L"diatweaks", 0) == 0) ||
                 b.Visibility() != mux::Visibility::Visible || b.ActualHeight() < 1)
                 continue;
@@ -7830,9 +7831,12 @@ static void UpdateChatButtonHover() {
             auto leave = mux::Input::PointerEventHandler([](wf::IInspectable const& s, mux::Input::PointerRoutedEventArgs const&) {
                 if (auto btn = s.try_as<muxc::Button>()) ShowChatBox(btn, 0);
             });
+            auto sync = mux::Input::PointerEventHandler([](wf::IInspectable const& s, mux::Input::PointerRoutedEventArgs const&) {
+                if (auto btn = s.try_as<muxc::Button>()) ShowChatBox(btn);
+            });
             b.AddHandler(mux::UIElement::PointerEnteredEvent(), winrt::box_value(enter), true);
-            for (auto ev : {mux::UIElement::PointerExitedEvent(),
-                            mux::UIElement::PointerCaptureLostEvent(), mux::UIElement::PointerCanceledEvent()})
+            b.AddHandler(mux::UIElement::PointerCaptureLostEvent(), winrt::box_value(sync), true);
+            for (auto ev : {mux::UIElement::PointerExitedEvent(), mux::UIElement::PointerCanceledEvent()})
                 b.AddHandler(ev, winrt::box_value(leave), true);
         }
         border.Opacity(b.IsPointerOver() ? 1.0 : 0.0);
