@@ -3833,6 +3833,11 @@ struct ArcWinBar {
     int64_t bookmarkVisToken = 0, copyLinkVisToken = 0, siteMenuVisToken = 0;
     double stackInset = 0, lastStackLeft = -1;
     bool stackInsetMeasured = false;
+    // The buttons' widths the group is centered with (see LayoutArcWin): Dia hides and re-shows them one
+    // by one on every page load, and recentering on each step made the bar twitch. A new set is taken
+    // once it has held still (settleL/R since settleSince).
+    double centerL = -1, centerR = -1, settleL = -1, settleR = -1;
+    uint64_t settleSince = 0;
     // A local file's path and what fits of it (see LayoutArcWin), for the room it was fitted to.
     std::wstring pathFull, pathShown;
     double pathRoom = -1;
@@ -3870,9 +3875,9 @@ static void RestoreArcWinSpacing(ArcWinBar& b) {
     b.stackColumn = {}, b.stackSpan = {}, b.stackAlignment = {}, b.stackMargin = {};
     b.spaced = nullptr;
     b.siteGap = nullptr;
-    b.stackInset = 0;
+    // (stackInset stays measured: it's Dia's grid padding, the same every time. Dia hides the buttons on
+    // every page load; measuring again put them 3 px off for a frame each time, then snapped them back.)
     b.lastStackLeft = -1;
-    b.stackInsetMeasured = false;
 }
 
 static void PutBackArcWinButtons(ArcWinBar& b) {
@@ -4176,7 +4181,24 @@ static void LayoutArcWin(ArcWinBar& b) {
         if (pane.ActualWidth() > 0)
             mid = pane.TransformToVisual(bar).TransformPoint({0, 0}).X + pane.ActualWidth() / 2;
     }
-    double x = mid - group / 2;
+    // Centered with the buttons' widths once they hold still: Dia hides ☆ / ⋯ / Copy link while a page loads
+    // and brings them back one at a time, and recentering on every step twitched the bar. Meanwhile the site
+    // stays put and the buttons come and go beside it. (Left hidden for a second: the page has none, e.g.
+    // a chat. No site: no buttons to wait for.)
+    {
+        uint64_t now = GetTickCount64();
+        auto same = [](double a, double c) { return std::abs(a - c) < 0.5; };
+        if (b.centerL < 0 || empty || (same(leftW, b.centerL) && same(rightW, b.centerR))) {
+            b.centerL = leftW, b.centerR = rightW, b.settleSince = 0;
+        } else {
+            if (!b.settleSince || !same(leftW, b.settleL) || !same(rightW, b.settleR))
+                b.settleL = leftW, b.settleR = rightW, b.settleSince = now;
+            if (now - b.settleSince >= (siteMenuHidden ? 1000u : 200u))
+                b.centerL = leftW, b.centerR = rightW, b.settleSince = 0;
+        }
+    }
+    double siteAt = mid - (b.centerL + w + 2 * pad + b.centerR) / 2 + b.centerL;
+    double x = siteAt - leftW;
     if (x < fieldL + 4 || x + group > fieldR - 4) x = fieldL + (fieldR - fieldL - group) / 2;
     x = std::round(x);
     if (std::abs(label.MaxWidth() - room) > 0.5) label.MaxWidth(room);
