@@ -10,6 +10,7 @@
 #undef GetCurrentTime
 #include <algorithm>
 #include "address_text.h"
+#include "newtab_url.h"
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.UI.h>
@@ -1356,11 +1357,17 @@ static bool ComputeSidebarOpen() {
     return false;
 }
 
-// A new tab shows Dia's start page (the "Ask anything" page with its cards) instead of a website.
+static bool InPopover(mux::DependencyObject d);
+
+// A new tab shows Dia's start page (the "Ask anything" page) instead of a website.
 static bool ComputeNewTab() {
     for (auto h : FindNodes(L"CardCanvas")) {
         auto fe = Obj<mux::FrameworkElement>(h);
         if (fe && fe.ActualWidth() >= 1 && ShownOnScreen(fe)) return true;
+    }
+    for (auto h : FindNodes(L"CommandBarContainerRoot")) {
+        auto bar = Obj<mux::FrameworkElement>(h);
+        if (bar && !InPopover(bar) && bar.ActualWidth() >= 1 && ShownOnScreen(bar)) return true;
     }
     for (auto h : FindNodes(L"AddressRichEditBox")) {
         auto reb = Obj<muxc::RichEditBox>(h);
@@ -3540,13 +3547,17 @@ static void UnthemePopovers() {
 
 static mux::FrameworkElement FindCommandBarInLayout(const mux::FrameworkElement& layout);
 static mux::FrameworkElement CommandBarIn(const mux::FrameworkElement& layout);
+static void OnCommandBarPopoverVisibility(const mux::FrameworkElement& layout);
+static void HookFloatingCommandBar(const mux::FrameworkElement& layout, const mux::FrameworkElement& bar);
 
 static void PlaceCommandBar(const mux::FrameworkElement& layout) {
     ThemePopover(layout);
+    OnCommandBarPopoverVisibility(layout);
     bool lifted = t_lift.popup && t_lift.layout.get() == layout;
     if (layout.Visibility() != mux::Visibility::Visible) return;
     auto bar = FindCommandBarInLayout(layout);
     if (!bar) return;  // some other popover (site menu, tab list, ...): leave it alone
+    HookFloatingCommandBar(layout, bar);
     bool floating = InNewTabMode() || ArcWindowsOn();
     bool arc = ArcSidebarOn();
     if (!floating && !arc) {
@@ -3600,8 +3611,7 @@ static void PlaceCommandBar(const mux::FrameworkElement& layout) {
         // below it, so the open bar sits around the middle and its box doesn't move as you type. Moved up
         // only as far as needed to keep the whole bar on screen.
         double h = cfe.ActualHeight();
-        double cardH = 0;
-        if (auto content = FindByName(layout, L"CommandBarContainerRoot")) cardH = content.ActualHeight();
+        double cardH = bar.ActualHeight();
         top = h * 0.4 - 28;  // (the box's middle at 40%)
         if (cardH > 0 && top + cardH > h - 24) top = h - 24 - cardH;
         top = (std::max)(48.0, top);
@@ -3620,6 +3630,10 @@ static void PlaceCommandBar(const mux::FrameworkElement& layout) {
 // place: also place every popover now (else only newly found ones are hooked and placed; after that they're
 // placed when Dia moves, sizes, shows or hides them).
 static void HookCommandBarPopovers(bool place) {
+    static thread_local unsigned long long t_lastPopoverRev = 0;
+    unsigned long long rev = Engine_TreeRevision();
+    if (!place && rev == t_lastPopoverRev) return;
+    t_lastPopoverRev = rev;
     for (auto h : FindNodes(L"PopoverLayoutRoot")) {
         auto layout = Obj<mux::FrameworkElement>(h);
         if (!layout) continue;
@@ -3678,7 +3692,8 @@ static void ScheduleArcAdopt() {
         try {
             UpdateAddressBars();
             // A command bar Dia just opened: placed (centered) before it's ever drawn at Dia's own spot.
-            if ((ArcWindowsOn() || Engine_TweakOn(L"floatingNewTab")) && !ArcSidebarOn()) HookCommandBarPopovers();
+            if ((ArcWindowsOn() || Engine_TweakOn(L"floatingNewTab")) && !ArcSidebarOn())
+                HookCommandBarPopovers(InNewTabMode());
             UpdateAddressField();
             StyleStartPages();
         } catch (...) {
@@ -4599,6 +4614,9 @@ static void UpdateArcWindows() {
         return;
     }
     for (auto h : FindNodes(L"ContentGroup")) {
+      // One window at a time: a window being closed (a Peek, say) throws RO_E_CLOSED from its elements,
+      // and that must not stop the others' bars. Its bar is dropped.
+      try {
         auto group = Obj<muxc::Grid>(h);
         if (!group) continue;
         auto it = t_arcWin.find(h);
@@ -4635,12 +4653,23 @@ static void UpdateArcWindows() {
         } else
             b.hover = false;
         LayoutArcWin(b);
+      } catch (winrt::hresult_error const& e) {
+        Log("arc: window bar failed 0x%08lx, dropped", (unsigned long)e.code());
+        if (auto it = t_arcWin.find(h); it != t_arcWin.end()) {
+            try { ArcWinOff(it->second); } catch (...) {}
+            t_arcWin.erase(it);
+        }
+      }
     }
-    for (auto it = t_arcWin.begin(); it != t_arcWin.end();)
-        if (it->second.group.get()) ++it;
-        else { ArcWinOff(it->second); it = t_arcWin.erase(it); }
-    HideOtherArcWinBars();
-    UpdateArcWinHeaders();
+    for (auto it = t_arcWin.begin(); it != t_arcWin.end();) {
+        bool keep = false;
+        try { keep = (bool)it->second.group.get(); } catch (...) {}
+        if (keep) { ++it; continue; }
+        try { ArcWinOff(it->second); } catch (...) {}
+        it = t_arcWin.erase(it);
+    }
+    try { HideOtherArcWinBars(); } catch (winrt::hresult_error const& e) { Log("arc: other bars 0x%08lx", (unsigned long)e.code()); }
+    try { UpdateArcWinHeaders(); } catch (winrt::hresult_error const& e) { Log("arc: headers 0x%08lx", (unsigned long)e.code()); }
 }
 
 // Return the old mode's controls and bindings before the new mode borrows them.
@@ -4797,8 +4826,633 @@ static void ScheduleNewTabEffect() {
     });
 }
 
-// Minimal shared helpers (Ctrl+T / Lightbox / Shortcuts / Ctrl+1-9 stripped)
-static bool InNewTabMode() { return false; }
+// ---------------------------------------------------------------- Floating New Tab (Ctrl+T / + New tab overlay)
+// Ctrl+T and sidebar "+ New tab" open Dia's native centered Ctrl+L overlay URL box over the current tab
+// (never visiting the New Tab page), clear the pre-filled current URL, and on submit open the resolved URL
+// or search query directly in a new foreground tab through Dia's own launch handler (the path external links
+// take, see RedirectLaunchToSelf), never showing the New Tab page or its white flash.
+
+static bool FloatingNewTabOn() { return Engine_TweakOn(L"floatingNewTab") && !Engine_Disabled(); }
+
+static std::atomic<bool> g_newTabMode{false};
+static std::atomic<bool> g_newTabClearOnOpen{false};
+static std::atomic<bool> g_newTabUserArrowed{false};
+static std::atomic<bool> g_newTabLayoutVisible{false};
+static std::atomic<double> g_newTabTriggeredAt{-1e9};
+static thread_local winrt::weak_ref<mux::FrameworkElement> t_newTabLayout;
+static thread_local std::set<void*> t_hookedCommandBars;
+
+static bool InNewTabMode() {
+    if (!FloatingNewTabOn()) return false;
+    if (!g_newTabMode.load()) return false;
+    if (!g_newTabLayoutVisible.load() && NowMs() - g_newTabTriggeredAt.load() > 1500) {
+        g_newTabMode = false;
+        g_newTabClearOnOpen = false;
+        g_newTabUserArrowed = false;
+        return false;
+    }
+    return true;
+}
+
+static void ResetNewTabMode() {
+    g_newTabMode = false;
+    g_newTabClearOnOpen = false;
+    g_newTabUserArrowed = false;
+    g_newTabLayoutVisible = false;
+    t_newTabLayout = nullptr;
+}
+
+static std::wstring ReadQueryText(const mux::FrameworkElement& box) {
+    if (!box) return L"";
+    if (auto tb = box.try_as<muxc::TextBox>()) return std::wstring(tb.Text());
+    if (auto reb = box.try_as<muxc::RichEditBox>()) {
+        winrt::hstring raw;
+        reb.Document().GetText(winrt::Microsoft::UI::Text::TextGetOptions::None, raw);
+        return std::wstring(raw);
+    }
+    return L"";
+}
+
+static bool QueryHasSelection(const mux::FrameworkElement& box) {
+    if (!box) return false;
+    if (auto tb = box.try_as<muxc::TextBox>()) return tb.SelectionLength() > 0;
+    if (auto reb = box.try_as<muxc::RichEditBox>()) {
+        auto sel = reb.Document().Selection();
+        return sel.StartPosition() != sel.EndPosition();
+    }
+    return false;
+}
+
+static void ClearQueryText(const mux::FrameworkElement& box) {
+    if (!box) return;
+    if (auto tb = box.try_as<muxc::TextBox>()) {
+        if (!tb.Text().empty()) tb.Text(L"");
+    } else if (auto reb = box.try_as<muxc::RichEditBox>()) {
+        winrt::hstring raw;
+        reb.Document().GetText(winrt::Microsoft::UI::Text::TextGetOptions::None, raw);
+        if (!newtab::Trim(std::wstring(raw)).empty())
+            reb.Document().SetText(winrt::Microsoft::UI::Text::TextSetOptions::None, L"");
+    }
+}
+
+static std::vector<std::wstring> DiaUserDataRoots() {
+    std::vector<std::wstring> roots;
+    if (const wchar_t* la = _wgetenv(L"LOCALAPPDATA")) {
+        roots.push_back(std::wstring(la) + L"\\Dia\\User Data");
+        UINT32 n = 0;
+        if (GetCurrentPackageFamilyName(&n, nullptr) == ERROR_INSUFFICIENT_BUFFER && n) {
+            std::wstring fam(n, L'\0');
+            if (GetCurrentPackageFamilyName(&n, fam.data()) == ERROR_SUCCESS) {
+                fam.resize(wcslen(fam.c_str()));
+                roots.push_back(std::wstring(la) + L"\\Packages\\" + fam + L"\\LocalCache\\Local\\Dia\\User Data");
+            }
+        }
+    }
+    return roots;
+}
+
+// Reads Dia's configured default search engine URL template from Preferences JSON (cached for 60s).
+// Safe to call from a background worker thread (no UI-thread disk I/O).
+static std::wstring DiaDefaultSearchTemplate() {
+    static std::mutex mu;
+    static std::wstring cached;
+    static double cachedAt = -1e9;
+    double now = NowMs();
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        if (now - cachedAt < 60000) return cached;
+    }
+    std::wstring found;
+    try {
+        namespace json = winrt::Windows::Data::Json;
+        auto readJson = [](const std::wstring& path, json::JsonObject& out) -> bool {
+            std::ifstream in(path, std::ios::binary);
+            if (!in) return false;
+            std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            return json::JsonObject::TryParse(winrt::to_hstring(text), out);
+        };
+        auto childObj = [](const json::JsonObject& o, const wchar_t* key) -> json::JsonObject {
+            if (!o) return nullptr;
+            auto v = o.TryLookup(key);
+            return v && v.ValueType() == json::JsonValueType::Object ? v.GetObject() : nullptr;
+        };
+        for (const auto& root : DiaUserDataRoots()) {
+            std::wstring profile = L"Default";
+            json::JsonObject state{nullptr};
+            if (readJson(root + L"\\Local State", state))
+                if (auto p = childObj(state, L"profile"))
+                    if (auto last = p.TryLookup(L"last_used"); last && last.ValueType() == json::JsonValueType::String &&
+                                                              !last.GetString().empty())
+                        profile = last.GetString();
+            json::JsonObject prefs{nullptr};
+            if (!readJson(root + L"\\" + profile + L"\\Preferences", prefs)) continue;
+            if (auto dsp = childObj(prefs, L"default_search_provider_data"))
+                if (auto tpl = childObj(dsp, L"template_url_data"))
+                    if (auto u = tpl.TryLookup(L"url"); u && u.ValueType() == json::JsonValueType::String)
+                        found = std::wstring(u.GetString());
+            if (!found.empty()) break;
+        }
+    } catch (...) {
+    }
+    std::lock_guard<std::mutex> lk(mu);
+    cached = found;
+    cachedAt = now;
+    return cached;
+}
+
+// Hands `url` to Dia's own launch handler the way a second `Dia.exe <url>` does (Windows App SDK AppInstance
+// redirection, see newtab_url.h), but from inside Dia: no second Dia.exe to start (that takes ~0.5 s,
+// loading Swift, ArcCore, crashpad and Sentry just to pass the URL on). This is Dia's path, so the
+// new tab opens like an external link, without the white flash Chromium's ProcessSingleton
+// (WM_COPYDATA) route brings. False when the request couldn't be queued: the caller starts Dia.exe.
+static bool RedirectLaunchToSelf(const std::wstring& exePath, const std::wstring& url) {
+    const std::wstring proc = newtab::WinAppSdkAppId(exePath) + L"_" + std::to_wstring(GetCurrentProcessId());
+    struct Handle {
+        HANDLE h = nullptr;
+        ~Handle() { if (h) CloseHandle(h); }
+    };
+    struct View {
+        void* p = nullptr;
+        ~View() { if (p) UnmapViewOfFile(p); }
+    };
+
+    Handle queueMap{OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, (proc + L"_RedirectionQueue").c_str())};
+    if (!queueMap.h) return Log("floating new tab: no AppInstance queue for %ls (%lu)", proc.c_str(), GetLastError()), false;
+    View queue{MapViewOfFile(queueMap.h, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0)};
+    if (!queue.p) return false;
+    // SharedMemory keeps its data size first: a different queue layout means a WinAppSDK we don't know.
+    if (*static_cast<size_t*>(queue.p) != newtab::kRedirectionQueueDataSize)
+        return Log("floating new tab: unexpected AppInstance queue size %zu", *static_cast<size_t*>(queue.p)), false;
+    Handle mutex{OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, (proc + L"_Mutex").c_str())};
+    Handle activated{OpenEventW(EVENT_MODIFY_STATE, FALSE, (proc + L"_ActivatedEvent").c_str())};
+    if (!mutex.h || !activated.h) return Log("floating new tab: AppInstance mutex/event missing"), false;
+
+    GUID id{};
+    wchar_t idText[64] = {};
+    if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, idText, (int)std::size(idText))) return false;
+    const std::wstring requestName = proc + L"_RedirectionRequest_" + idText;
+    const std::wstring uri = newtab::BuildLaunchRedirectUri(exePath, url);
+
+    // RedirectionRequest: [size_t data size][bool "URI, not COM marshaled"][UTF-16 URI + NUL].
+    const size_t dataSize = sizeof(bool) + (uri.size() + 1) * sizeof(wchar_t);
+    auto request = std::make_unique<Handle>();
+    request->h = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                    (DWORD)(sizeof(size_t) + dataSize), requestName.c_str());
+    if (!request->h || GetLastError() == ERROR_ALREADY_EXISTS) return false;
+    {
+        View v{MapViewOfFile(request->h, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0)};
+        if (!v.p) return false;
+        auto* bytes = static_cast<uint8_t*>(v.p);
+        *reinterpret_cast<size_t*>(bytes) = dataSize;
+        bytes[sizeof(size_t)] = 1;
+        memcpy(bytes + sizeof(size_t) + 1, uri.c_str(), (uri.size() + 1) * sizeof(wchar_t));
+    }
+    // Dia sets this once it has read the request; the mapping must stay open until then.
+    auto done = std::make_unique<Handle>();
+    done->h = CreateEventW(nullptr, TRUE, FALSE, (requestName + L"_ActivatedEvent").c_str());
+    if (!done->h) return false;
+
+    DWORD w = WaitForSingleObject(mutex.h, 2000);
+    if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) return Log("floating new tab: AppInstance mutex busy"), false;
+    bool queued = newtab::RedirectionQueueEnqueue(static_cast<uint8_t*>(queue.p) + sizeof(size_t), id);
+    ReleaseMutex(mutex.h);
+    if (!queued) return Log("floating new tab: AppInstance queue full or damaged"), false;
+    SetEvent(activated.h);
+
+    if (WaitForSingleObject(done->h, 10000) != WAIT_OBJECT_0) {
+        // Queued but not read yet: keep the request alive (Dia may still read it) instead of starting a
+        // second Dia.exe that would open the URL twice.
+        Log("floating new tab: AppInstance request not read after 10 s");
+        request.release();
+        done.release();
+    }
+    return true;
+}
+
+// Opens a typed URL or search query directly in a new foreground tab without visiting the New Tab page.
+static void OpenInNewTabDirect(const std::wstring& rawInput) {
+    std::wstring trimmed = newtab::Trim(rawInput);
+    if (trimmed.empty()) return;
+    std::thread([trimmed] {
+        HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        try {
+            std::wstring searchTpl = DiaDefaultSearchTemplate();
+            std::wstring url = newtab::ResolveCommandBarInput(trimmed, searchTpl);
+            if (url.empty()) {
+                if (SUCCEEDED(co)) CoUninitialize();
+                return;
+            }
+            wchar_t exeBuf[MAX_PATH * 2] = {};
+            DWORD exeLen = GetModuleFileNameW(nullptr, exeBuf, (DWORD)std::size(exeBuf));
+            std::wstring exePath(exeBuf, exeLen);
+            std::wstring cwd;
+            wchar_t cwdBuf[MAX_PATH * 2] = {};
+            if (DWORD n = GetCurrentDirectoryW((DWORD)std::size(cwdBuf), cwdBuf); n > 0 && n < std::size(cwdBuf))
+                cwd.assign(cwdBuf, n);
+            else if (auto slash = exePath.find_last_of(L'\\'); slash != std::wstring::npos)
+                cwd = exePath.substr(0, slash);
+
+            if (RedirectLaunchToSelf(exePath, url)) {
+                Log("floating new tab: opened via AppInstance redirect");
+                if (SUCCEEDED(co)) CoUninitialize();
+                return;
+            }
+
+            // Fallback: spawn Dia.exe <url>, which makes the same AppInstance redirect and exits (~0.5 s).
+            if (!exePath.empty()) {
+                std::wstring cmd = L"\"" + exePath + L"\" \"" + url + L"\"";
+                std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+                cmdBuf.push_back(L'\0');
+                STARTUPINFOW si{sizeof(si)};
+                PROCESS_INFORMATION pi{};
+                BOOL created = CreateProcessW(exePath.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE,
+                                              CREATE_NO_WINDOW, nullptr, cwd.empty() ? nullptr : cwd.c_str(), &si, &pi);
+                if (created) {
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                }
+                Log("floating new tab: opened via Dia.exe fallback (ok=%d)", (int)created);
+            }
+        } catch (...) {
+            Log("floating new tab: open worker failed");
+        }
+        if (SUCCEEDED(co)) CoUninitialize();
+    }).detach();
+}
+
+void Ui_OpenInNewTab(const std::wstring& text) { OpenInNewTabDirect(text); }
+
+static void SendKeys(std::initializer_list<std::pair<WORD, bool>> keys);
+static void AfterFrames(int frames, std::function<void()> fn);
+
+// Extracts the target URL or query from a suggestion row inside CommandBarContainerRoot.
+// Sets isSwitchToTab=true when the row is a "Switch to tab" action (which Dia should handle natively).
+static std::wstring ExtractSuggestionRowDestination(const mux::DependencyObject& row, bool& isSwitchToTab) {
+    isSwitchToTab = false;
+    if (!row) return L"";
+    std::vector<std::wstring> texts;
+    std::function<void(const mux::DependencyObject&, int)> walk = [&](const mux::DependencyObject& d, int depth) {
+        if (!d || depth > 25) return;
+        if (auto ue = d.try_as<mux::UIElement>(); ue && ue.Visibility() != mux::Visibility::Visible) return;
+        if (auto tb = d.try_as<muxc::TextBlock>()) {
+            std::wstring t = newtab::Trim(std::wstring(tb.Text()));
+            if (!t.empty()) texts.push_back(t);
+        }
+        int n = muxm::VisualTreeHelper::GetChildrenCount(d);
+        for (int i = 0; i < n; i++) walk(muxm::VisualTreeHelper::GetChild(d, i), depth + 1);
+    };
+    walk(row, 0);
+
+    std::wstring bestUrl;
+    std::wstring firstText;
+    for (const auto& t : texts) {
+        std::wstring low = newtab::LowerAscii(t);
+        if (low == L"switch to tab" || low == L"switch to this tab") {
+            isSwitchToTab = true;
+            return L"";
+        }
+        // Skip single-glyph icon TextBlocks (Fluent/Segoe icon font codepoints >= 0xE000).
+        if (t.size() == 1 && (uint16_t)t[0] >= 0xE000) continue;
+        if (firstText.empty()) firstText = t;
+        if (bestUrl.empty()) {
+            // Prefer explicit URLs or bare hostnames shown in the row's subtitle.
+            if (newtab::HasExplicitNavigationScheme(t)) {
+                bestUrl = t;
+            } else if (t.find(L' ') == std::wstring::npos && t.find(L'.') != std::wstring::npos) {
+                std::wstring resolved = newtab::ResolveCommandBarInput(t);
+                if (newtab::StartsWithI(resolved, L"https://") || newtab::StartsWithI(resolved, L"http://")) {
+                    // Make sure it didn't just turn into a Google search fallback.
+                    if (resolved.find(L"google.com/search?q=") == std::wstring::npos) bestUrl = t;
+                }
+            }
+        }
+    }
+    return !bestUrl.empty() ? bestUrl : firstText;
+}
+
+static mux::FrameworkElement FindQueryBoxInBar(const mux::FrameworkElement& bar) {
+    for (auto h : FindNodes(L"QueryTextBox")) {
+        auto fe = Obj<mux::FrameworkElement>(h);
+        if (!fe) continue;
+        if (InsideOf(fe, bar)) return fe;
+    }
+    return nullptr;
+}
+
+static mux::DependencyObject SelectedSuggestionContainer(const mux::FrameworkElement& bar) {
+    for (auto h : FindNodes(L"SuggestionsListView")) {
+        auto lv = Obj<muxc::ListViewBase>(h);
+        if (!lv || !InsideOf(lv, bar) || !ShownOnScreen(lv)) continue;
+        int idx = lv.SelectedIndex();
+        if (idx >= 0) {
+            if (auto c = lv.ContainerFromIndex(idx)) return c;
+        }
+    }
+    return nullptr;
+}
+
+static void DismissPopoverAndOpen(const std::wstring& destination) {
+    Log("floating new tab: submit (%zu chars)", destination.size());
+    ResetNewTabMode();
+    SendKeys({{VK_ESCAPE, true}, {VK_ESCAPE, false}});
+    OpenInNewTabDirect(destination);
+}
+
+static void OnCommandBarPopoverVisibility(const mux::FrameworkElement& layout) {
+    bool vis = layout.Visibility() == mux::Visibility::Visible;
+    if (!vis) {
+        if (t_newTabLayout.get() == layout) ResetNewTabMode();
+    } else if (g_newTabMode.load() && FindCommandBarInLayout(layout)) {
+        g_newTabLayoutVisible = true;
+        t_newTabLayout = winrt::make_weak(layout);
+    }
+}
+
+static void HandleFloatingNewTabSubmit() {
+    auto layout = t_newTabLayout.get();
+    auto bar = layout && layout.Visibility() == mux::Visibility::Visible ? FindCommandBarInLayout(layout) : nullptr;
+    if (!bar) {
+        for (auto h : FindNodes(L"PopoverLayoutRoot")) {
+            auto l = Obj<mux::FrameworkElement>(h);
+            if (l && l.Visibility() == mux::Visibility::Visible) {
+                if (auto b = FindCommandBarInLayout(l)) { layout = l; bar = b; break; }
+            }
+        }
+    }
+    if (!bar || !InNewTabMode()) {
+        // Overlay wasn't actually open: pass the Enter key back to Dia untouched.
+        ResetNewTabMode();
+        SendKeys({{VK_RETURN, true}, {VK_RETURN, false}});
+        return;
+    }
+    std::wstring dest;
+    if (g_newTabUserArrowed.load()) {
+        if (auto row = SelectedSuggestionContainer(bar)) {
+            bool isSwitch = false;
+            dest = ExtractSuggestionRowDestination(row, isSwitch);
+            if (isSwitch) {
+                // Let Dia natively switch to the existing tab.
+                ResetNewTabMode();
+                SendKeys({{VK_RETURN, true}, {VK_RETURN, false}});
+                return;
+            }
+        }
+    }
+    if (dest.empty()) {
+        if (auto qbox = FindQueryBoxInBar(bar)) dest = newtab::Trim(ReadQueryText(qbox));
+    }
+    if (dest.empty()) {
+        ResetNewTabMode();
+        SendKeys({{VK_ESCAPE, true}, {VK_ESCAPE, false}});
+        return;
+    }
+    DismissPopoverAndOpen(dest);
+}
+
+static void HookFloatingCommandBar(const mux::FrameworkElement& layout, const mux::FrameworkElement& bar) {
+    if (!bar) return;
+
+    if (t_hookedCommandBars.insert(winrt::get_abi(bar)).second) {
+        auto weakBar = winrt::make_weak(bar);
+        bar.AddHandler(
+            mux::UIElement::PointerPressedEvent(),
+            winrt::box_value(mux::Input::PointerEventHandler([weakBar](wf::IInspectable const&,
+                                                                       mux::Input::PointerRoutedEventArgs const& e) {
+                try {
+                    if (!InNewTabMode()) return;
+                    auto barEl = weakBar.get();
+                    if (!barEl) return;
+                    if (!e.GetCurrentPoint(barEl).Properties().IsLeftButtonPressed()) return;
+                    auto src = e.OriginalSource().try_as<mux::DependencyObject>();
+                    if (!src) return;
+                    // Check for click on SubmitButton or a suggestion item (ListViewItem / SelectorItem).
+                    mux::FrameworkElement rowItem{nullptr};
+                    mux::FrameworkElement submitBtn{nullptr};
+                    for (auto d = src; d && d != barEl; d = muxm::VisualTreeHelper::GetParent(d)) {
+                        if (auto fe = d.try_as<mux::FrameworkElement>(); fe && fe.Name() == L"SubmitButton") {
+                            submitBtn = fe;
+                            break;
+                        }
+                        if (auto lvi = d.try_as<muxc::Primitives::SelectorItem>()) {
+                            rowItem = lvi;
+                            break;
+                        }
+                    }
+                    if (submitBtn) {
+                        submitBtn.ReleasePointerCaptures();
+                        e.Handled(true);
+                        HandleFloatingNewTabSubmit();
+                        return;
+                    }
+                    if (!rowItem) return;
+                    bool isSwitch = false;
+                    std::wstring dest = ExtractSuggestionRowDestination(rowItem, isSwitch);
+                    if (isSwitch) {
+                        ResetNewTabMode();
+                        return;  // Let Dia switch to the existing tab natively.
+                    }
+                    if (dest.empty()) return;
+                    rowItem.ReleasePointerCaptures();
+                    e.Handled(true);
+                    DismissPopoverAndOpen(dest);
+                } catch (...) {
+                }
+            })),
+            true);
+    }
+
+    if (InNewTabMode()) {
+        g_newTabLayoutVisible = true;
+        t_newTabLayout = winrt::make_weak(layout);
+        if (g_newTabClearOnOpen.load()) {
+            if (auto qbox = FindQueryBoxInBar(bar)) {
+                ClearQueryText(qbox);
+                auto weakBox = winrt::make_weak(qbox);
+                AfterFrames(1, [weakBox] {
+                    if (!InNewTabMode() || !g_newTabClearOnOpen.load()) return;
+                    if (auto b = weakBox.get(); b && QueryHasSelection(b)) ClearQueryText(b);
+                });
+                AfterFrames(3, [weakBox] {
+                    if (!InNewTabMode() || !g_newTabClearOnOpen.load()) return;
+                    if (auto b = weakBox.get(); b && QueryHasSelection(b)) ClearQueryText(b);
+                    g_newTabClearOnOpen = false;
+                });
+            }
+        }
+    }
+}
+
+static bool HasVisibleCommandBarPopover() {
+    for (auto h : FindNodes(L"PopoverLayoutRoot")) {
+        auto l = Obj<mux::FrameworkElement>(h);
+        if (l && l.Visibility() == mux::Visibility::Visible && FindCommandBarInLayout(l)) return true;
+    }
+    return false;
+}
+
+static void OpenFloatingNewTab() {
+    if (!FloatingNewTabOn()) return;
+    if (InNewTabMode() && HasVisibleCommandBarPopover()) {
+        ResetNewTabMode();
+        SendKeys({{VK_ESCAPE, true}, {VK_ESCAPE, false}});
+        return;
+    }
+    g_newTabMode = true;
+    g_newTabClearOnOpen = true;
+    g_newTabUserArrowed = false;
+    g_newTabLayoutVisible = false;
+    g_newTabTriggeredAt = NowMs();
+    // Read the search engine now (Preferences JSON, cached 60 s), off the UI thread, so Enter needn't.
+    std::thread([] {
+        HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        try { DiaDefaultSearchTemplate(); } catch (...) {}
+        if (SUCCEEDED(co)) CoUninitialize();
+    }).detach();
+    HookCommandBarPopovers(false);
+    OpenCommandBar();
+    AfterFrames(1, [] {
+        if (!InNewTabMode()) return;
+        HookCommandBarPopovers(true);
+    });
+    AfterFrames(3, [] {
+        if (!InNewTabMode() || g_newTabLayoutVisible.load()) return;
+        HookCommandBarPopovers(true);
+    });
+}
+
+// Low-level keyboard hook (on its own thread via llhook.h) to intercept Ctrl+T (even when focus is
+// inside Chromium's Chrome_RenderWidgetHostHWND) and plain Enter while the Floating New Tab overlay
+// is open (running strictly before Dia's own QueryTextBox::PreviewKeyDown handler).
+static LowLevelHookThread g_newTabKeyHook;
+static std::atomic<HWND> g_newTabKeyWindow{nullptr};
+static std::atomic<bool> g_newTabKeyPosted{false};
+static std::atomic<bool> g_newTabSubmitPosted{false};
+static std::atomic<bool> g_newTabSwallowedT{false};
+static std::atomic<bool> g_newTabSwallowedEnter{false};
+static DWORD g_newTabKeyThread = 0;
+static constexpr UINT WM_FLOATING_NEW_TAB = WM_APP + 0x574;
+static constexpr UINT WM_FLOATING_NEW_TAB_SUBMIT = WM_APP + 0x575;
+
+static LRESULT CALLBACK FloatingNewTabWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_FLOATING_NEW_TAB) {
+        g_newTabKeyPosted = false;
+        try { OpenFloatingNewTab(); } catch (...) {}
+        return 0;
+    }
+    if (msg == WM_FLOATING_NEW_TAB_SUBMIT) {
+        g_newTabSubmitPosted = false;
+        try { HandleFloatingNewTabSubmit(); } catch (...) {}
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static LRESULT CALLBACK FloatingNewTabKeyProc(int code, WPARAM wp, LPARAM lp) {
+    if (code == HC_ACTION && lp) {
+        auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lp);
+        if (!(kb->flags & LLKHF_INJECTED)) {
+            DWORD vk = kb->vkCode;
+            bool down = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
+            bool up = (wp == WM_KEYUP || wp == WM_SYSKEYUP);
+
+            if (vk == 'T') {
+                if (down) {
+                    bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+                    bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                    bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+                    bool win = ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) != 0;
+                    if (ctrl && !shift && !alt && !win) {
+                        DWORD fgPid = 0;
+                        GetWindowThreadProcessId(GetForegroundWindow(), &fgPid);
+                        HWND target = g_newTabKeyWindow.load();
+                        if (fgPid == GetCurrentProcessId() && target) {
+                            g_newTabSwallowedT = true;
+                            if (!g_newTabKeyPosted.exchange(true))
+                                if (!PostMessageW(target, WM_FLOATING_NEW_TAB, 0, 0)) g_newTabKeyPosted = false;
+                            return 1;
+                        }
+                    }
+                } else if (up && g_newTabSwallowedT.exchange(false)) {
+                    return 1;
+                }
+            } else if (g_newTabMode.load()) {
+                if (vk == VK_RETURN) {
+                    if (down && g_newTabLayoutVisible.load()) {
+                        bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+                        bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                        bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+                        if (!ctrl && !shift && !alt) {
+                            DWORD fgPid = 0;
+                            GetWindowThreadProcessId(GetForegroundWindow(), &fgPid);
+                            HWND target = g_newTabKeyWindow.load();
+                            if (fgPid == GetCurrentProcessId() && target) {
+                                g_newTabSwallowedEnter = true;
+                                if (!g_newTabSubmitPosted.exchange(true))
+                                    if (!PostMessageW(target, WM_FLOATING_NEW_TAB_SUBMIT, 0, 0)) g_newTabSubmitPosted = false;
+                                return 1;
+                            }
+                        }
+                    } else if (up && g_newTabSwallowedEnter.exchange(false)) {
+                        return 1;
+                    }
+                } else if (down) {
+                    if (vk == VK_ESCAPE) {
+                        g_newTabMode = false;
+                        g_newTabClearOnOpen = false;
+                        g_newTabUserArrowed = false;
+                        g_newTabLayoutVisible = false;
+                    } else if (vk == VK_UP || vk == VK_DOWN) {
+                        g_newTabUserArrowed = true;
+                        g_newTabClearOnOpen = false;
+                    } else if (vk != VK_CONTROL && vk != VK_LCONTROL && vk != VK_RCONTROL &&
+                               vk != VK_SHIFT && vk != VK_LSHIFT && vk != VK_RSHIFT &&
+                               vk != VK_MENU && vk != VK_LMENU && vk != VK_RMENU) {
+                        g_newTabClearOnOpen = false;
+                    }
+                }
+            } else if (up && vk == VK_RETURN && g_newTabSwallowedEnter.exchange(false)) {
+                return 1;
+            }
+        }
+    }
+    return CallNextHookEx(nullptr, code, wp, lp);
+}
+
+static void UpdateFloatingNewTabHook() {
+    bool on = FloatingNewTabOn();
+    if (!on && g_newTabMode.load()) ResetNewTabMode();
+    if (!g_newTabKeyThread) {
+        if (!on) return;
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = FloatingNewTabWindowProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"DiaTweaksFloatingNewTab";
+        RegisterClassW(&wc);
+        HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
+        if (!hwnd) return;
+        g_newTabKeyWindow = hwnd;
+        g_newTabKeyThread = GetCurrentThreadId();
+    }
+    if (GetCurrentThreadId() != g_newTabKeyThread) return;
+    static bool hookFailed = false;
+    if (!on) hookFailed = false;
+    if (on == g_newTabKeyHook.Running() || (on && hookFailed)) return;
+    if (on) {
+        if (!g_newTabKeyHook.Start(nullptr, FloatingNewTabKeyProc)) {
+            hookFailed = true;
+            Log("floating new tab: key hook failed %lu", g_newTabKeyHook.Error());
+        } else {
+            Log("floating new tab: Ctrl+T hook on");
+        }
+    } else {
+        g_newTabKeyHook.Stop();
+        g_newTabKeyPosted = false;
+        g_newTabSubmitPosted = false;
+        g_newTabSwallowedT = false;
+        g_newTabSwallowedEnter = false;
+        Log("floating new tab: Ctrl+T hook off");
+    }
+}
 
 static mux::FrameworkElement FocusedQueryBox() {
     for (auto h : FindNodes(L"QueryTextBox")) {
@@ -5556,7 +6210,61 @@ static void UpdateSidebarNoDrag() {
     }
 }
 
-static void HookSidebarNewTabButtons() {}
+static void HookSidebarNewTabButtons() {
+    if (!FloatingNewTabOn()) return;
+    static thread_local unsigned long long t_lastNewTabBtnRev = 0;
+    unsigned long long rev = Engine_TreeRevision();
+    if (rev == t_lastNewTabBtnRev) return;
+    t_lastNewTabBtnRev = rev;
+    t_newTabButtons.erase(std::remove_if(t_newTabButtons.begin(), t_newTabButtons.end(),
+                                         [](const winrt::weak_ref<muxc::Button>& w) { return !w.get(); }),
+                          t_newTabButtons.end());
+    for (auto h : FindNodes(L"RowsPanel")) {
+        auto panel = Obj<muxc::Panel>(h);
+        if (!panel) continue;
+        for (auto const& child : panel.Children()) {
+            auto btn = child.try_as<muxc::Button>();
+            if (!btn || !btn.Name().empty()) continue;
+            bool known = std::any_of(t_newTabButtons.begin(), t_newTabButtons.end(),
+                                     [&](const winrt::weak_ref<muxc::Button>& w) { return w.get() == btn; });
+            if (known) continue;
+            t_newTabButtons.push_back(winrt::make_weak(btn));
+            auto weakBtn = winrt::make_weak(btn);
+            btn.AddHandler(
+                mux::UIElement::PointerPressedEvent(),
+                winrt::box_value(mux::Input::PointerEventHandler([weakBtn](wf::IInspectable const&,
+                                                                           mux::Input::PointerRoutedEventArgs const& e) {
+                    try {
+                        if (!FloatingNewTabOn()) return;
+                        auto b = weakBtn.get();
+                        if (!b || !e.GetCurrentPoint(b).Properties().IsLeftButtonPressed()) return;
+                        t_newTabPress = weakBtn;
+                        b.ReleasePointerCaptures();
+                        e.Handled(true);
+                    } catch (...) {
+                    }
+                })),
+                true);
+            btn.AddHandler(
+                mux::UIElement::PointerReleasedEvent(),
+                winrt::box_value(mux::Input::PointerEventHandler([weakBtn](wf::IInspectable const&,
+                                                                           mux::Input::PointerRoutedEventArgs const& e) {
+                    try {
+                        auto b = weakBtn.get();
+                        if (!b || t_newTabPress.get() != b) return;
+                        t_newTabPress = nullptr;
+                        if (!FloatingNewTabOn()) return;
+                        auto pt = e.GetCurrentPoint(b).Position();
+                        if (pt.X < 0 || pt.Y < 0 || pt.X > b.ActualWidth() || pt.Y > b.ActualHeight()) return;
+                        e.Handled(true);
+                        OpenFloatingNewTab();
+                    } catch (...) {
+                    }
+                })),
+                true);
+        }
+    }
+}
 
 // ---------------------------------------------------------------- window buttons (minimize/maximize/close)
 // Hidden window buttons must also stop being buttons: Dia registers their areas with Windows
@@ -8076,6 +8784,7 @@ bool Ui_Tick() {
         }
         if (disabled || tick % 2 == 0) changed = UpdateStates();
         UpdateAddressWheelHook();
+        UpdateFloatingNewTabHook();
         stage = "arc";
         UpdateAddressBars();
         stage = "startPages";
@@ -8099,8 +8808,9 @@ bool Ui_Tick() {
             if (logged < 20) logged++, Log("ui tick error (titleBar)");
         }
         stage = "commandBar";
-        if (ArcWindowsOn() && !ArcSidebarOn())
+        if ((ArcWindowsOn() || FloatingNewTabOn()) && !ArcSidebarOn())
             HookCommandBarPopovers();  // (Arc mode hooks them already)
+        if (tick % 3 == 0) HookSidebarNewTabButtons();
         stage = "media";
         Media_Tick();
         if (disabled || tick % 3 == 0) {

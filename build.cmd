@@ -32,6 +32,11 @@ if /i "%~1"=="test-media" (
     bin\media-state-test.exe
     exit /b
 )
+if /i "%~1"=="test-newtab" (
+    cl %FLAGS% tests\newtab_url_test.cpp /Fobin\ /Febin\newtab-url-test.exe || exit /b 1
+    bin\newtab-url-test.exe
+    exit /b
+)
 rem C++/WinRT headers for Dia's WinUI live in gen\ (made from Dia's own .winmd files by gen-winrt.cmd).
 if not exist gen\winrt\Microsoft.UI.Xaml.Controls.h call "%~dp0gen-winrt.cmd" || exit /b 1
 for /f "delims=" %%v in ('dir /b /ad /o-n "%ProgramFiles(x86)%\Windows Kits\10\Include\10.*" 2^>nul') do if not defined SDKV set "SDKV=%%v"

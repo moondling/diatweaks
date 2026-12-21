@@ -31,6 +31,10 @@ jobs:
         shell: cmd
         run: call build.cmd test-media
 
+      - name: Test newtab URL resolver
+        shell: cmd
+        run: call build.cmd test-newtab
+
       - name: Build
         shell: cmd
         run: |
