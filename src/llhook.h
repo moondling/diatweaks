@@ -14,6 +14,8 @@
 // report and waits for a key, this thread included, and the hooks would stall all input on the PC for as
 // long (zioder/WinDiaTweaks#58). ReleaseAll() takes every hook off; the crash guard in tap.cpp calls it
 // before that happens. It takes no lock and works from any thread, the crashed one included.
+//
+// The hooks are set again every few seconds (see Rehook), as Windows can drop them silently.
 
 #include <windows.h>
 
@@ -78,6 +80,24 @@ public:
 
 private:
     static constexpr int kMaxThreads = 8;
+
+    // Windows takes a low-level hook off without a word when one call of it runs past
+    // LowLevelHooksTimeout, and this thread can miss that limit when it isn't scheduled in time (waking
+    // from sleep, a loaded PC, efficiency mode slowing a background Dia). The hook then looks set but is
+    // never called again, so Ctrl+T reaches Dia's own (flashing) New Tab until the tweak is toggled. So
+    // every few seconds the hooks are set again: the new one first, then the old one off, leaving no
+    // gap. That is two cheap calls; nothing more runs per key or mouse move.
+    static constexpr UINT kRehookMs = 5000;
+
+    void Rehook(std::atomic<HHOOK>& slot, int idHook, HOOKPROC proc, HMODULE mod) {
+        HHOOK old = slot.load();
+        if (!old || !proc) return;  // never set, or ReleaseAll took it off: leave it off
+        HHOOK fresh = SetWindowsHookExW(idHook, proc, mod, 0);
+        if (!fresh) return;  // keep the old one
+        // Lost to a ReleaseAll between the load and here: it's off for good, so take the new one off too.
+        if (slot.compare_exchange_strong(old, fresh)) UnhookWindowsHookEx(old);
+        else UnhookWindowsHookEx(fresh);
+    }
     static std::atomic<LowLevelHookThread*> (&Registry())[kMaxThreads] {
         static std::atomic<LowLevelHookThread*> slots[kMaxThreads];
         return slots;
@@ -111,8 +131,18 @@ private:
         self->keysHook_ = keys;
         if (self->ok_) self->Register();
         SetEvent(self->ready_);
-        if (self->ok_)
-            while (GetMessageW(&msg, nullptr, 0, 0) > 0) DispatchMessageW(&msg);
+        if (self->ok_) {
+            UINT_PTR timer = SetTimer(nullptr, 0, kRehookMs, nullptr);
+            while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+                if (msg.message == WM_TIMER && !msg.hwnd && msg.wParam == timer) {
+                    self->Rehook(self->mouseHook_, WH_MOUSE_LL, self->mouse_, self_mod);
+                    self->Rehook(self->keysHook_, WH_KEYBOARD_LL, self->keys_, self_mod);
+                    continue;
+                }
+                DispatchMessageW(&msg);
+            }
+            if (timer) KillTimer(nullptr, timer);
+        }
         self->Unregister();
         // (Null if ReleaseAll already took them off.)
         if (HHOOK h = self->mouseHook_.exchange(nullptr)) UnhookWindowsHookEx(h);
