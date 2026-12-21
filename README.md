@@ -16,6 +16,7 @@ A minimal, personal stripped-down fork of [WinDiaTweaks](https://github.com/ziod
   - **Downloads folder button**
 - **Page**
   - **Still New Tab background**
+  - **Floating New Tab** (off by default) — `Ctrl+T` opens a floating address box over the current page instead of a blank tab. Type a URL or search and press `Enter`; the tab opens instantly through Dia's own launch path, without the white flash of Dia's new tab page.
 - **Sidebar & Tab Bar**
   - **Chat icon on tabs with Chat open** — shows a subtle chat icon on sidebar tabs that have the Chat panel open.
 - **Media Controls**
@@ -25,7 +26,7 @@ A minimal, personal stripped-down fork of [WinDiaTweaks](https://github.com/ziod
 - **Disable tweaks**
   - Pauses all tweaks, restores Dia's default values, and steps out of the UI loop while remembering your enabled tweaks and options for when you re-enable them.
 
-Everything else from upstream WinDiaTweaks (Peek, Tidy Tabs, Profile Emojis, Shortcuts, Floating New Tab / Lightbox, Arc Sidebar URL bar, History Suggestions, Window Material, Square Corners, etc.) has been stripped out to keep the patcher lean.
+Everything else from upstream WinDiaTweaks (Peek, Tidy Tabs, Profile Emojis, Shortcuts, Lightbox, Arc Sidebar URL bar, History Suggestions, Window Material, Square Corners, etc.) has been stripped out to keep the patcher lean.
 
 ## Install / Update on Other Machines
 
@@ -43,6 +44,7 @@ Requires Visual Studio 2022 (or Build Tools) with the C++ workload and Windows 1
 
 ```cmd
 build.cmd
+build.cmd test-newtab   :: unit test for the Floating New Tab URL/search resolver
 ```
 
 To publish a new release:
