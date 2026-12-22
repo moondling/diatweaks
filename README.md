@@ -45,7 +45,10 @@ Requires Visual Studio 2022 (or Build Tools) with the C++ workload and Windows 1
 ```cmd
 build.cmd
 build.cmd test-newtab   :: unit test for the Floating New Tab URL/search resolver
+build.cmd test-media    :: unit test for the Media Controls state
 ```
+
+`reload.ps1` rebuilds, then force-closes and restarts Dia with the new build.
 
 To publish a new release:
 
@@ -53,3 +56,19 @@ To publish a new release:
 git tag v0.1.1
 git push origin v0.1.1
 ```
+
+## Source Layout
+
+| File in `src` | What it holds |
+|---|---|
+| `diatweaks.cpp` | The `diatweaks.exe` command and the `DiaLauncher.exe` launcher |
+| `tap.cpp` | The engine inside Dia: UI tree tracking, `tweaks.conf` and its property rules |
+| `ui.cpp` | Core of the code-driven tweaks: the tick, window states, watched properties, probe |
+| `ui_settings.cpp` | The Patches page in Dia's Settings, and Updates |
+| `ui_look.cpp` | Toolbar and address field look, small tweaks (bookmark, downloads, chat, loading line) |
+| `ui_arc.cpp` | Centered (Arc for Windows) address bar |
+| `ui_newtab.cpp` | Command bar, New Tab page, Floating New Tab |
+| `ui_window.cpp` | Toolbar in the title bar, window buttons |
+| `ui_toolbar.cpp` | Hidden and short toolbar, window regions |
+| `ui_common.h` | Helpers, types and declarations the `ui*.cpp` files share |
+| `media.cpp` | Media Controls |
