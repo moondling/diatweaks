@@ -40,7 +40,7 @@ if /i "%~1"=="test-newtab" (
 rem C++/WinRT headers for Dia's WinUI live in gen\ (made from Dia's own .winmd files by gen-winrt.cmd).
 if not exist gen\winrt\Microsoft.UI.Xaml.Controls.h call "%~dp0gen-winrt.cmd" || exit /b 1
 for /f "delims=" %%v in ('dir /b /ad /o-n "%ProgramFiles(x86)%\Windows Kits\10\Include\10.*" 2^>nul') do if not defined SDKV set "SDKV=%%v"
-cl %FLAGS% /bigobj /Zi /I gen /I "%ProgramFiles(x86)%\Windows Kits\10\Include\%SDKV%\cppwinrt" /LD src\tap.cpp src\ui.cpp src\ui_settings.cpp src\ui_newtab.cpp src\ui_look.cpp src\ui_window.cpp src\media.cpp /Fobin\ /Febin\DiaTweaksTap.dll /link /DEBUG /OPT:REF /DEF:src\tap.def ole32.lib oleaut32.lib user32.lib gdi32.lib shell32.lib windowsapp.lib dwmapi.lib comctl32.lib msimg32.lib || exit /b 1
+cl %FLAGS% /bigobj /Zi /I gen /I "%ProgramFiles(x86)%\Windows Kits\10\Include\%SDKV%\cppwinrt" /LD src\tap.cpp src\ui.cpp src\ui_settings.cpp src\ui_newtab.cpp src\ui_look.cpp src\ui_window.cpp src\ui_toolbar.cpp src\media.cpp /Fobin\ /Febin\DiaTweaksTap.dll /link /DEBUG /OPT:REF /DEF:src\tap.def ole32.lib oleaut32.lib user32.lib gdi32.lib shell32.lib windowsapp.lib dwmapi.lib comctl32.lib msimg32.lib || exit /b 1
 cl %FLAGS% /I bin /I "%ProgramFiles(x86)%\Windows Kits\10\Include\%SDKV%\cppwinrt" src\diatweaks.cpp /Fobin\ /Febin\diatweaks.exe /link ole32.lib user32.lib shell32.lib windowsapp.lib || exit /b 1
 rem DiaLauncher.exe: the same program without a console window, for the "Dia (Tweaks)" shortcut.
 cl %FLAGS% /DWDT_LAUNCHER /I bin /I "%ProgramFiles(x86)%\Windows Kits\10\Include\%SDKV%\cppwinrt" src\diatweaks.cpp /Fobin\DiaLauncher.obj /Febin\DiaLauncher.exe /link /SUBSYSTEM:WINDOWS /ENTRY:wmainCRTStartup ole32.lib user32.lib shell32.lib windowsapp.lib || exit /b 1
