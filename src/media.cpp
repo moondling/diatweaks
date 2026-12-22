@@ -74,7 +74,7 @@ namespace mapr = winrt::Microsoft::UI::Xaml::Automation::Provider;
 
 #define Log Engine_Log
 
-HWND Ui_TopWindowFor(const mux::XamlRoot& root);  // (ui.cpp)
+HWND Ui_TopWindowFor(const mux::XamlRoot& root);  // (ui_toolbar.cpp)
 
 namespace {
 

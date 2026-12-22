@@ -1,5 +1,5 @@
 #pragma once
-// Shared between tap.cpp (tree tracking + property rules) and ui.cpp (the Patches page and tweaks that
+// Shared between tap.cpp (tree tracking + property rules) and ui*.cpp (the Patches page and tweaks that
 // need real code). Everything here is called on one of Dia's UI threads unless noted.
 
 #include <windows.h>
@@ -56,7 +56,7 @@ IInspectable* Engine_Object(InstanceHandle h);  // AddRef'd, or null
 // Dia changed a property that a tweak overrides; newText is Dia's new value as text.
 void Engine_OnDiaChanged(InstanceHandle h, const std::wstring& prop, const std::wstring& newText);
 
-// ---- provided by ui.cpp
+// ---- provided by ui*.cpp
 // Runs every timer tick on each UI thread. Returns true when a state used by rules changed.
 bool Ui_Tick();
 // Window states rules can depend on (state=<name>): sidebarOpen, newTab.

@@ -1,7 +1,13 @@
-// ui.cpp - everything in DiaTweaks that needs real WinUI code instead of property rules:
-//   * the "Patches" page added to Dia's own Settings window
-//   * window states that rules can depend on (sidebarOpen, newTab)
-//   * code-driven tweaks (window material, profile emoji, downloads, tab switcher, ...)
+// ui.cpp - the core of everything in DiaTweaks that needs real WinUI code instead of property rules: the tick,
+// window states that rules can depend on (sidebarOpen, newTab), watched properties and the probe.
+// The rest is in:
+//   * ui_settings.cpp  the "Patches" page added to Dia's own Settings window
+//   * ui_look.cpp      toolbar and address field look, small code-driven tweaks
+//   * ui_arc.cpp       Arc URL bars
+//   * ui_newtab.cpp    command bar, New Tab page, Floating New Tab
+//   * ui_window.cpp    toolbar in the title bar, window buttons
+//   * ui_toolbar.cpp   hidden and thin toolbar, window regions
+//   * ui_common.h      what they share
 // Runs on Dia's UI threads only (called from the engine's timer and from WinUI events).
 
 #include "ui_common.h"
