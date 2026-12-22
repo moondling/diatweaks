@@ -704,11 +704,12 @@ static void DoDump() {
 
 static std::vector<DWORD> g_uiThreads;
 
-static bool RulesUseState() {
+// A rule that's on follows the pointer at the top edge (other states don't need the watcher).
+static bool RulesUseHover() {
     for (auto& r : g_rules)
         if (TweakOn(r.tweak))
             for (auto& c : r.conds)
-                if (c.field == L"state") return true;
+                if (c.field == L"state" && (c.value == L"hover" || c.value == L"showToolbar")) return true;
     return false;
 }
 
@@ -891,7 +892,7 @@ static VOID CALLBACK TimerProc(HWND, UINT, UINT_PTR, DWORD) {
     // depend on where Ui_Tick has just moved things.
     if (reevaluate) EvaluateThread();
     bool stateChanged = Ui_Tick();
-    bool watchHover = !g_disabled && (RulesUseState() || TweakOn(L"hideToolbar"));
+    bool watchHover = !g_disabled && (RulesUseHover() || TweakOn(L"hideToolbar"));
     if (g_watchHover.exchange(watchHover) != watchHover && watchHover) SetEvent(g_watchHoverOn);
     if (reevaluate) EvaluateThread();
     else if (stateChanged && !g_disabled) EvaluateStateNodes(), Ui_StateApplied();

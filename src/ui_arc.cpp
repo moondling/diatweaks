@@ -100,6 +100,32 @@ mux::FrameworkElement FindByName(const mux::DependencyObject& under, const wchar
     }).try_as<mux::FrameworkElement>();
 }
 
+mux::FrameworkElement FindByNameCached(const mux::DependencyObject& under, const wchar_t* name) {
+    if (!under) return nullptr;
+    struct Found {
+        winrt::weak_ref<mux::DependencyObject> under;
+        winrt::weak_ref<mux::FrameworkElement> el;
+        bool any = false;
+    };
+    static thread_local std::map<std::pair<void*, std::wstring>, Found> cache;
+    static thread_local unsigned long long revision = ~0ull;
+    static thread_local ULONGLONG since = 0;
+    // (Also dropped every 2 s, for changes in parts that aren't in the window, which aren't reported.)
+    auto rev = Engine_TreeRevision();
+    auto now = GetTickCount64();
+    if (rev != revision || now - since >= 2000) cache.clear(), revision = rev, since = now;
+    auto key = std::make_pair(winrt::get_abi(under), std::wstring(name));
+    if (auto it = cache.find(key); it != cache.end() && it->second.under.get() == under) {
+        if (!it->second.any) return nullptr;
+        if (auto el = it->second.el.get()) return el;
+    }
+    auto el = FindByName(under, name);
+    Found f{winrt::make_weak(under)};
+    if (el) f.el = winrt::make_weak(el), f.any = true;
+    cache.insert_or_assign(std::move(key), std::move(f));
+    return el;
+}
+
 static bool MoveInto(ArcState& st, const mux::FrameworkElement& el, const muxc::Panel& to, mux::Thickness margin,
                      mux::HorizontalAlignment halign) {
     auto from = muxm::VisualTreeHelper::GetParent(el).try_as<muxc::Panel>();
@@ -1097,7 +1123,7 @@ void LayoutArcWinSafe(const std::function<bool(const ArcWinBar&)>& which) {
 
 // Hide Dia's text (Dia rebuilds it when a tab navigates) and keep ours in step with it.
 static void AttachArcWinDisplay(ArcWinBar& b, const mux::FrameworkElement& host) {
-    auto d = FindByName(host, L"AddressRichEditBox");
+    auto d = FindByNameCached(host, L"AddressRichEditBox");
     if (b.display.el == d) return;
     HideAddress(b.display, d, false);
     if (auto reb = d.try_as<muxc::RichEditBox>()) {
@@ -1137,10 +1163,10 @@ static void LayoutArcWin(ArcWinBar& b) {
     auto pill = b.pill.get();
     if (!bar || !label || !pill) return;
     auto source = b.st.source.get();
-    auto host = source ? FindByName(source, L"AssistantBarHost") : nullptr;
-    auto bookmark = host ? FindByName(host, L"BookmarkButton") : nullptr;
-    auto siteMenu = host ? FindByName(host, L"SiteMenuButton") : nullptr;
-    auto copyLink = host ? FindByName(host, L"CopyLinkButton") : nullptr;
+    auto host = source ? FindByNameCached(source, L"AssistantBarHost") : nullptr;
+    auto bookmark = host ? FindByNameCached(host, L"BookmarkButton") : nullptr;
+    auto siteMenu = host ? FindByNameCached(host, L"SiteMenuButton") : nullptr;
+    auto copyLink = host ? FindByNameCached(host, L"CopyLinkButton") : nullptr;
     // Dia hides the site menu on chat pages, but leaves ☆ and Copy link visible. Centered exposes
     // UrlBarTrailingStack permanently, so both follow the site menu (and restore Dia's binding when a site
     // returns). Bookmark in ⋯ menu hides ☆ too (here, not in UpdateBookmarkInMenu: one owner for Visibility).
@@ -1202,7 +1228,7 @@ static void LayoutArcWin(ArcWinBar& b) {
     // A new chat has no visible native address field. Keep the strip empty there; the New Tab page's
     // card canvas still gets its address prompt, and the floating new-tab relay can supply its text.
     auto pageGroup = b.group.get();
-    auto cards = pageGroup ? FindByName(pageGroup, L"CardCanvas") : nullptr;
+    auto cards = pageGroup ? FindByNameCached(pageGroup, L"CardCanvas") : nullptr;
     if (!shown && relay.empty() && !(cards && ShownOnScreen(cards))) {
         if (label.Visibility() != mux::Visibility::Collapsed) label.Visibility(mux::Visibility::Collapsed);
         if (pill.Visibility() != mux::Visibility::Collapsed) pill.Visibility(mux::Visibility::Collapsed);
@@ -1227,7 +1253,7 @@ static void LayoutArcWin(ArcWinBar& b) {
     // field under it does.
     if (!pill.IsHitTestVisible()) pill.IsHitTestVisible(true);
     // Arc draws the site in its icon color.
-    auto ref = FindByName(bar, L"ReloadButton").try_as<muxc::Control>();
+    auto ref = FindByNameCached(bar, L"ReloadButton").try_as<muxc::Control>();
     // In the title bar, use the sidebar color directly: Dia can briefly recolor
     // the reload button on hover before the toolbar look restores its foreground.
     auto fg = ToolbarSidebar() ? SidebarTextBrush() : ref ? ref.Foreground() : reb ? reb.Foreground() : label.Foreground();
@@ -1235,7 +1261,7 @@ static void LayoutArcWin(ArcWinBar& b) {
 
     // Dia's page buttons that are showing: the first goes before the site, the rest after it.
     std::vector<mux::FrameworkElement> buttons;
-    auto trailing = host ? FindByName(host, L"UrlBarTrailingStack").try_as<muxc::Panel>() : nullptr;
+    auto trailing = host ? FindByNameCached(host, L"UrlBarTrailingStack").try_as<muxc::Panel>() : nullptr;
     if (!empty && trailing && trailing.Visibility() == mux::Visibility::Visible)
         for (auto const& c : trailing.Children())
             if (auto fe = c.try_as<mux::FrameworkElement>(); fe && fe != b.siteGap &&
@@ -1257,13 +1283,13 @@ static void LayoutArcWin(ArcWinBar& b) {
     if (shown) {
         fieldL = host.TransformToVisual(bar).TransformPoint({0, 0}).X;
         fieldR = fieldL + host.ActualWidth();
-    } else if (auto reload = FindByName(bar, L"ReloadButton")) {  // the field's spot: after reload
+    } else if (auto reload = FindByNameCached(bar, L"ReloadButton")) {  // the field's spot: after reload
         fieldL = reload.TransformToVisual(bar).TransformPoint({0, 0}).X + reload.ActualWidth() + 8;
         fieldR = barW - 8;
     }
-    if (auto left = FindByName(bar, L"diatweaksArcWinLeft"); left && left.ActualWidth() > 0)
+    if (auto left = FindByNameCached(bar, L"diatweaksArcWinLeft"); left && left.ActualWidth() > 0)
         fieldL = (std::max)(fieldL, (double)left.TransformToVisual(bar).TransformPoint({0, 0}).X + left.ActualWidth());
-    if (auto right = FindByName(bar, L"diatweaksArcWinRight"); right && right.ActualWidth() > 0)
+    if (auto right = FindByNameCached(bar, L"diatweaksArcWinRight"); right && right.ActualWidth() > 0)
         fieldR = (std::min)(fieldR, (double)right.TransformToVisual(bar).TransformPoint({0, 0}).X);
     // Copy link goes before the site, the rest (☆, ⋯) after it: [⧉] site [☆] [⋯].
     bool hasLeft = copyLink && std::find(buttons.begin(), buttons.end(), copyLink) != buttons.end();
@@ -1355,7 +1381,7 @@ static void LayoutArcWin(ArcWinBar& b) {
     {
         double h = 0;
         if (!buttons.empty()) h = buttons[0].ActualHeight();
-        else if (auto reload = FindByName(bar, L"ReloadButton")) h = reload.ActualHeight();
+        else if (auto reload = FindByNameCached(bar, L"ReloadButton")) h = reload.ActualHeight();
         if (h >= 20 && h <= 40 && std::abs(pill.Height() - h) > 0.5) pill.Height(h);
     }
     // Keep native buttons laid out together, with room for the site label.
@@ -1634,7 +1660,7 @@ static void HookArcWinHover(const mux::FrameworkElement& host) {
         auto host = sender.try_as<mux::FrameworkElement>();
         for (auto& [h, x] : t_arcWin) {
             auto source = x.st.source.get();
-            if (!source || FindByName(source, L"AssistantBarHost") != host) continue;
+            if (!source || FindByNameCached(source, L"AssistantBarHost") != host) continue;
             bool on = !left && OverPill(x.pill.get(), e);
             if (on != x.hover) {
                 x.hover = on;
@@ -1771,7 +1797,6 @@ void UpdateArcWindows() {
             PopupLogMark("swap: done");
         }
         PlaceArcWinStrip(b);
-        auto host = FindByName(bar, L"AssistantBarHost");
         if (auto pill = b.pill.get()) {
             TrackArcPointer(pill);
             if (b.hover && PointerLeftWindow(pill)) b.hover = false;  // events can miss a leave

@@ -408,6 +408,8 @@ void Detach(const mux::UIElement& el, const muxc::Panel& known);
 extern thread_local std::map<InstanceHandle, ArcState> t_arc;
 mux::FrameworkElement FindInRoot(const wchar_t* name, const mux::XamlRoot& root);
 mux::FrameworkElement FindByName(const mux::DependencyObject& under, const wchar_t* name);
+// The same, remembered (also when there's none) until elements enter or leave the tree: for what runs often.
+mux::FrameworkElement FindByNameCached(const mux::DependencyObject& under, const wchar_t* name);
 void FlushArcTrailing(ArcState& st);
 void OpenCommandBar();
 bool ToolbarReadyForMove(const mux::FrameworkElement& bar);
