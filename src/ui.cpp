@@ -4,164 +4,9 @@
 //   * code-driven tweaks (window material, profile emoji, downloads, tab switcher, ...)
 // Runs on Dia's UI threads only (called from the engine's timer and from WinUI events).
 
-#include <unknwn.h>
-// windows.h maps GetCurrentTime to GetTickCount (a Win16 leftover), which clashes with WinUI's
-// Storyboard::GetCurrentTime.
-#undef GetCurrentTime
-#include <algorithm>
-#include "address_text.h"
-#include "newtab_url.h"
-#include <winrt/Windows.Foundation.h>
-#include <winrt/Windows.Foundation.Collections.h>
-#include <winrt/Windows.UI.h>
-#include <winrt/Microsoft.UI.h>
-#include <winrt/Microsoft.UI.Text.h>
-#include <winrt/Microsoft.UI.Composition.h>
-#include <winrt/Microsoft.UI.Composition.SystemBackdrops.h>
-#include <winrt/Windows.Foundation.Numerics.h>
-#include <winrt/Microsoft.UI.Xaml.h>
-#include <winrt/Microsoft.UI.Xaml.Controls.h>
-#include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
-#include <winrt/Microsoft.UI.Xaml.Hosting.h>
-#include <winrt/Microsoft.UI.Xaml.Input.h>
-#include <winrt/Microsoft.UI.Input.h>
-#include <winrt/Microsoft.UI.Content.h>
-#include <winrt/Microsoft.UI.Windowing.h>
-#include <winrt/Windows.Graphics.h>
-#include <cmath>
-#include <climits>
-#include <limits>
-#include <winrt/Microsoft.UI.Xaml.Automation.h>
-#include <winrt/Microsoft.UI.Xaml.Automation.Peers.h>
-#include <winrt/Microsoft.UI.Xaml.Automation.Provider.h>
-#include <winrt/Microsoft.UI.Xaml.Data.h>
-#include <winrt/Microsoft.UI.Xaml.Media.h>
-#include <winrt/Microsoft.UI.Xaml.Media.Animation.h>
-#include <winrt/Windows.System.h>
-#include <winrt/Microsoft.UI.Dispatching.h>
-#include <winrt/Microsoft.UI.Xaml.Shapes.h>
-#include <winrt/Microsoft.UI.Xaml.Documents.h>
-#include <winrt/Windows.Data.Json.h>
-#include <appmodel.h>
-#include <shlobj.h>
-#include <shellapi.h>
-#include <winrt/Windows.Storage.Streams.h>
-#include <winrt/Microsoft.UI.Xaml.Media.Imaging.h>
-#include <optional>
+#include "ui_common.h"
 
-#include <atomic>
-#include <fstream>
-#include <map>
-#include <mutex>
-#include <set>
-#include <sstream>
-#include <thread>
-
-#include <mmdeviceapi.h>
-#include <commctrl.h>
-#include <audiopolicy.h>
-#include <audioclient.h>
-
-#include "engine.h"
-#include <commctrl.h>
-#include "llhook.h"
-
-namespace wf = winrt::Windows::Foundation;
-namespace mux = winrt::Microsoft::UI::Xaml;
-namespace muxc = winrt::Microsoft::UI::Xaml::Controls;
-namespace muxm = winrt::Microsoft::UI::Xaml::Media;
-namespace muxsh = winrt::Microsoft::UI::Xaml::Shapes;
-using winrt::box_value;
-using winrt::unbox_value_or;
-
-#define Log Engine_Log
-
-static mux::FrameworkElement FindByName(const mux::DependencyObject& under, const wchar_t* name);
 static thread_local bool t_sliding = false;
-static void UpdateThinToolbar();
-
-static mux::FrameworkElement FirstIn(const mux::DependencyObject& root,
-                                     const std::function<bool(const mux::FrameworkElement&)>& pred) {
-    if (!root) return nullptr;
-    if (auto fe = root.try_as<mux::FrameworkElement>(); fe && pred(fe)) return fe;
-    int n = muxm::VisualTreeHelper::GetChildrenCount(root);
-    for (int i = 0; i < n; i++)
-        if (auto r = FirstIn(muxm::VisualTreeHelper::GetChild(root, i), pred)) return r;
-    return nullptr;
-}
-
-static bool InsideOf(const mux::DependencyObject& d, const mux::DependencyObject& ancestor) {
-    for (auto p = d; p; p = muxm::VisualTreeHelper::GetParent(p))
-        if (p == ancestor) return true;
-    return false;
-}
-
-// ---------------------------------------------------------------- helpers
-
-template <class T>
-static T Obj(InstanceHandle h) {
-    IInspectable* p = Engine_Object(h);
-    if (!p) return nullptr;
-    wf::IInspectable i;
-    winrt::attach_abi(i, p);
-    return i.try_as<T>();
-}
-
-static std::string N(const std::wstring& w) {
-    if (w.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
-    std::string s(n, 0);
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), s.data(), n, nullptr, nullptr);
-    return s;
-}
-
-static InstanceHandle FindNode(const std::wstring& name, const std::wstring& typeSuffix = L"") {
-    InstanceHandle found = 0;
-    Engine_ForEachNode([&](const NodeRef& r) {
-        if (found || r.name != name) return;
-        if (!typeSuffix.empty() && (r.type.size() < typeSuffix.size() ||
-                                    r.type.compare(r.type.size() - typeSuffix.size(), typeSuffix.size(), typeSuffix)))
-            return;
-        found = r.handle;
-    });
-    return found;
-}
-
-static std::vector<InstanceHandle> FindNodes(const std::wstring& name) {
-    std::vector<InstanceHandle> out;
-    Engine_ForEachNode([&](const NodeRef& r) {
-        if (r.name == name) out.push_back(r.handle);
-    });
-    return out;
-}
-
-static wf::IInspectable Resource(const wchar_t* key) {
-    try {
-        auto res = mux::Application::Current().Resources();
-        auto k = box_value(key);
-        if (auto v = res.TryLookup(k)) return v;
-    } catch (...) {
-    }
-    return nullptr;
-}
-
-static muxm::Brush BrushRes(const wchar_t* key, winrt::Windows::UI::Color fallback) {
-    if (auto b = Resource(key).try_as<muxm::Brush>()) return b;
-    return muxm::SolidColorBrush(fallback);
-}
-
-static winrt::Windows::UI::Color Rgba(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255) { return {a, r, g, b}; }
-
-// Depth-first search of the live visual tree under an element.
-template <class F>
-static mux::DependencyObject FindVisual(mux::DependencyObject root, F pred, int depth = 0) {
-    if (!root || depth > 60) return nullptr;
-    if (pred(root)) return root;
-    int n = muxm::VisualTreeHelper::GetChildrenCount(root);
-    for (int i = 0; i < n; i++)
-        if (auto r = FindVisual(muxm::VisualTreeHelper::GetChild(root, i), pred, depth + 1)) return r;
-    return nullptr;
-}
 
 // ---------------------------------------------------------------- probe (for making tweaks)
 // `diatweaks probe Name1 Name2` writes probe.txt; this logs live facts about those elements.
@@ -1100,7 +945,7 @@ static mux::FrameworkElement UpdatesSection(NavHook& hook) {
     return Section(L"Updates", {host});
 }
 
-static void SyncUpdates() {
+void SyncUpdates() {
     MaybeAutoCheck();
     int gen = g_updGen;
     for (auto& h : t_navs) {
@@ -1214,7 +1059,7 @@ static mux::FrameworkElement BuildPage(NavHook& hook) {
 
 // Keeps switches in step with tweaks.conf (e.g. after `diatweaks enable ...` or "Turn all off").
 static void RebuildShownPages();
-static void SyncToggles() {
+void SyncToggles() {
     static thread_local bool lastSafe = Engine_SafeMode();
     static thread_local bool lastDisabled = Engine_Disabled();
     if (lastSafe != Engine_SafeMode() || lastDisabled != Engine_Disabled()) {
@@ -1316,7 +1161,7 @@ static void HookNav(InstanceHandle navH) {
     Log("Patches: added to Settings");
 }
 
-static void ScanForSettings() {
+void ScanForSettings() {
     // Dia's Settings window is a NavigationView with an item named "advanced".
     for (auto adv : FindNodes(L"advanced")) {
         InstanceHandle p = Engine_Parent(adv);
@@ -1341,7 +1186,7 @@ bool Ui_State(const std::wstring& name) {
 }
 
 // Visible on screen: the element and every element above it are Visible.
-static bool ShownOnScreen(mux::FrameworkElement fe) {
+bool ShownOnScreen(mux::FrameworkElement fe) {
     for (mux::DependencyObject d = fe; d; d = muxm::VisualTreeHelper::GetParent(d))
         if (auto u = d.try_as<mux::UIElement>(); u && u.Visibility() != mux::Visibility::Visible) return false;
     return true;
@@ -1356,8 +1201,6 @@ static bool ComputeSidebarOpen() {
     }
     return false;
 }
-
-static bool InPopover(mux::DependencyObject d);
 
 // A new tab shows Dia's start page (the "Ask anything" page) instead of a website.
 static bool ComputeNewTab() {
@@ -1385,14 +1228,14 @@ static bool ComputeNewTab() {
 // toolbar and the Arc URL bar in the sidebar lay the toolbar out themselves and take priority over it;
 // Centered (Arc for Windows) keeps its strip, which goes up with the toolbar. Split view keeps Dia's layout
 // (a toolbar in each pane). The colors stay in all of these.
-static bool TitleBarMoveWanted(bool split) {
+bool TitleBarMoveWanted(bool split) {
     return Engine_TweakOn(L"titleBar") && !split && !Engine_TweakOn(L"hideToolbar") &&
            !(Engine_TweakOn(L"arcUrlBar") && Engine_TweakValue(L"arcUrlBar") != L"windows");
 }
 
 // True for a main window pane's toolbar (inside ContentGroup or our titleBar host);
 // false for Dia's built-in Peek overlay card so opening Peek never triggers split view or steals the toolbar.
-static bool IsMainPaneToolbar(const mux::DependencyObject& d) {
+bool IsMainPaneToolbar(const mux::DependencyObject& d) {
     for (auto p = d; p; p = muxm::VisualTreeHelper::GetParent(p))
         if (auto fe = p.try_as<mux::FrameworkElement>()) {
             auto n = fe.Name();
@@ -1474,12 +1317,12 @@ static void ScheduleAddressTextRefresh();
 
 // Toolbar in the title bar: the toolbar comes in the sidebar's colors (with Dia's site colors up there it
 // clashed, and the page's rounded top corners come with these). Off: Dia's own, adaptive colors.
-static bool TitleBarOn() { return Engine_TweakOn(L"titleBar"); }
+bool TitleBarOn() { return Engine_TweakOn(L"titleBar"); }
 // The move itself (see TitleBarMoveWanted).
-static bool TitleBarMoveOn() { return TitleBarMoveWanted(Ui_State(L"split")); }
+bool TitleBarMoveOn() { return TitleBarMoveWanted(Ui_State(L"split")); }
 // The sidebar's colors come with Toolbar in the title bar only: Centered (Arc for Windows) keeps Dia's
 // toolbar colors, following the site, unless that's on too.
-static bool ToolbarSidebar() { return TitleBarOn(); }
+bool ToolbarSidebar() { return TitleBarOn(); }
 
 static muxm::Brush LookClear() {
     static thread_local muxm::Brush b = muxm::SolidColorBrush(Rgba(0, 0, 0, 0));
@@ -1487,7 +1330,7 @@ static muxm::Brush LookClear() {
 }
 
 // The sidebar's text color, taken from Dia's ⌄ button in the sidebar header (as the Arc URL bar does).
-static muxm::Brush SidebarTextBrush() {
+muxm::Brush SidebarTextBrush() {
     for (auto h : FindNodes(L"OverflowButton")) {
         bool inHeader = false;
         for (auto p = Engine_Parent(h); p && !inHeader; p = Engine_Parent(p)) inHeader = Engine_Name(p) == L"WindowDragHeader";
@@ -1609,15 +1452,7 @@ static void LookPalette(const mux::FrameworkElement& strip) {
     }
 }
 
-// The address field: on hover Dia fills it with a site-colored brush of its own; use the sidebar's hover fill.
-struct FieldHover {
-    winrt::weak_ref<muxc::Border> bar;
-    muxm::Brush dia{nullptr};
-    int64_t token = 0;
-    winrt::event_token entered{}, exited{};
-    bool over = false;
-};
-static thread_local std::map<void*, FieldHover> t_fieldHover;
+thread_local std::map<void*, FieldHover> t_fieldHover;
 
 struct DefaultTrailingHover {
     mux::FrameworkElement stack{nullptr};
@@ -1640,7 +1475,7 @@ static void RestoreDefaultTrailing(void* id) {
     t_defaultTrailingHover.erase(it);
 }
 
-static void RestoreAllDefaultTrailing() {
+void RestoreAllDefaultTrailing() {
     while (!t_defaultTrailingHover.empty()) RestoreDefaultTrailing(t_defaultTrailingHover.begin()->first);
 }
 
@@ -1744,7 +1579,6 @@ struct AddressSaved {
 };
 static thread_local std::map<void*, AddressSaved> t_address;
 static thread_local std::set<void*> t_addressHooked;
-static void ScheduleToolbarLook();
 static winrt::Windows::UI::Color SiteColorFor(mux::DependencyObject d);
 
 static winrt::Windows::UI::Color BrushColor(const muxm::Brush& b, winrt::Windows::UI::Color fallback) {
@@ -1927,7 +1761,7 @@ static LRESULT CALLBACK AddressWheelProc(int code, WPARAM wp, LPARAM lp) {
     return CallNextHookEx(nullptr, code, wp, lp);
 }
 
-static void UpdateAddressWheelHook() {
+void UpdateAddressWheelHook() {
     bool on = ToolbarSidebar() && !Engine_TweakOn(L"arcUrlBar");
     if (!g_addressWheelThread) {
         if (!on) return;
@@ -2041,7 +1875,6 @@ static thread_local std::vector<SidebarPageClip> t_sidebarPageClips;
 // never smoothed (in Dia too, at the bottom). Nothing XAML can draw covers it exactly: the window behind
 // is a system backdrop material, not a color to match.
 // Only the corners: where the page sits (its distance from the window's edges) is Dia's, or Edge-to-edge's.
-static constexpr float kPageClipTop = 7;
 
 static void UpdateSidebarPageCorners() {
     using winrt::Microsoft::UI::Xaml::Hosting::ElementCompositionPreview;
@@ -2110,10 +1943,7 @@ static void UpdateSidebarPageCorners() {
     }
 }
 
-static void UnthemePopovers();
-static void HookCommandBarPopovers(bool place = true);
-
-static void UpdateToolbarLook() {
+void UpdateToolbarLook() {
     UpdateSidebarPageCorners();
     if (!TitleBarOn()) UnthemePopovers();
     if (!ToolbarSidebar()) {
@@ -2163,7 +1993,7 @@ static void UpdateToolbarLook() {
 }
 
 // Dia builds a toolbar for each tab it shows; give it the sidebar look before its first frame is drawn.
-static void ScheduleToolbarLook() {
+void ScheduleToolbarLook() {
     if (t_lookPending || !ToolbarSidebar()) return;
     t_lookPending = true;
     t_lookToken = muxm::CompositionTarget::Rendering([](auto&&, auto&&) {
@@ -2178,10 +2008,10 @@ static void ScheduleToolbarLook() {
 
 // --- URL bar placement (arcUrlBar): "sidebar" = Arc (address bar in the sidebar), "windows" = Arc
 // (Windows) (the toolbar stays; just the site, centered in it).
-static bool ArcSidebarOn() { return false; }
-static bool ArcWindowsOn() { return Engine_TweakOn(L"arcUrlBar") && Engine_TweakValue(L"arcUrlBar") == L"windows"; }
+bool ArcSidebarOn() { return false; }
+bool ArcWindowsOn() { return Engine_TweakOn(L"arcUrlBar") && Engine_TweakValue(L"arcUrlBar") == L"windows"; }
 // Bookmark in ⋯ menu: the ☆ button is hidden and the site menu (⋯) gets a Bookmark item (UpdateBookmarkInMenu).
-static bool BookmarkInMenuOn() { return Engine_TweakOn(L"bookmarkInMenu"); }
+bool BookmarkInMenuOn() { return Engine_TweakOn(L"bookmarkInMenu"); }
 
 // --- Always show address field: the field's background and its buttons, not just on hover.
 struct FieldState {
@@ -2198,7 +2028,7 @@ struct ButtonsState {
 static thread_local std::vector<ButtonsState> t_buttons;
 static thread_local std::vector<FieldState> t_field;
 
-static void RestoreAddressFieldButtons() {
+void RestoreAddressFieldButtons() {
     for (auto& b : t_buttons)
         if (auto st = b.stack.get()) {
             if (b.binding) st.SetBinding(mux::UIElement::OpacityProperty(), b.binding);
@@ -2207,7 +2037,7 @@ static void RestoreAddressFieldButtons() {
     t_buttons.clear();
 }
 
-static void UpdateAddressField() {
+void UpdateAddressField() {
     bool on = Engine_TweakOn(L"alwaysShowAddressField") || Engine_TweakOn(L"arcUrlBar");  // (either Arc mode)
     if (Engine_TweakOn(L"arcUrlBar")) RestoreAddressFieldButtons();
     if (on) {
@@ -2276,31 +2106,20 @@ static void UpdateAddressField() {
 }
 
 // ---------------------------------------------------------------- Arc URL bar
-static double NowMs();
 // Arc-style sidebar: Dia's own sidebar toggle, back/forward/reload buttons and its real address
 // field (with its suggestions, bookmark and site-menu buttons) are moved out of the top toolbar into two
 // rows under the sidebar header; the top toolbar is then hidden. Like Arc's single-toolbar mode, the
 // real elements are moved (not copied), so everything keeps working. Turning the patch off puts each
 // element back exactly where it was.
 
-// A property of one of Dia's elements that we change, as Dia had it: its binding, its local value, or
-// nothing (then a style or default gives the value). Put back as that: the value it happened to show would
-// freeze it (after Centered -> Arc -> Toolbar (Dia) the bar stayed centered, ☆ / ⋯ stuck).
-struct SavedProp {
-    winrt::weak_ref<mux::FrameworkElement> el;
-    mux::DependencyProperty dp{nullptr};
-    mux::Data::BindingBase binding{nullptr};
-    wf::IInspectable local{nullptr};
-};
-
-static SavedProp SaveProp(const mux::FrameworkElement& fe, const mux::DependencyProperty& dp) {
+SavedProp SaveProp(const mux::FrameworkElement& fe, const mux::DependencyProperty& dp) {
     SavedProp s{winrt::make_weak(fe), dp};
     if (auto be = fe.GetBindingExpression(dp)) s.binding = be.ParentBinding();
     else s.local = fe.ReadLocalValue(dp);
     return s;
 }
 
-static void PutBack(const SavedProp& s) {
+void PutBack(const SavedProp& s) {
     auto fe = s.el.get();
     if (!fe || !s.dp) return;
     try {
@@ -2314,16 +2133,6 @@ static void PutBack(const SavedProp& s) {
         }
     }
 }
-
-// Keep the text alive until its overrides have been restored. Dia can replace the address editor
-// during navigation; a weak reference alone can expire before we remove its empty clip.
-struct HiddenAddress {
-    mux::FrameworkElement el{nullptr};
-    SavedProp opacity, clip, hit, tab;
-    int64_t opacityToken = 0, clipToken = 0;
-    winrt::event_token textToken{};
-    bool textWatched = false;
-};
 
 static void RestoreAddress(HiddenAddress& display) {
     auto el = display.el;
@@ -2370,7 +2179,7 @@ static void HideAddress(HiddenAddress& display, const mux::FrameworkElement& el,
 
 // Takes el out of its panel. Once that panel has left the window (in a tab Dia dropped), VisualTreeHelper
 // finds no parent, so the panel we put it in (`known`) is tried too.
-static void Detach(const mux::UIElement& el, const muxc::Panel& known) {
+void Detach(const mux::UIElement& el, const muxc::Panel& known) {
     uint32_t i;
     for (auto p : {muxm::VisualTreeHelper::GetParent(el).try_as<muxc::Panel>(), known})
         if (p && p.Children().IndexOf(el, i)) {
@@ -2379,72 +2188,15 @@ static void Detach(const mux::UIElement& el, const muxc::Panel& known) {
         }
 }
 
-struct Moved {
-    winrt::weak_ref<mux::UIElement> el;
-    winrt::weak_ref<muxc::Panel> from;  // original parent
-    winrt::weak_ref<muxc::Panel> into;  // ours it went into
-    uint32_t index = 0;
-    SavedProp margin, halign, context;
-    // Kept visible while in the sidebar (Dia hides the sidebar button in every split pane but the
-    // leftmost): Dia's own value to put back, and our watch on it.
-    bool pinned = false;
-    mux::Data::BindingBase visBinding{nullptr};
-    winrt::Windows::Foundation::IInspectable visLocal{nullptr};
-    int64_t visToken = 0;
-    // Held, for an item that isn't the tab's own (the space name, from the sidebar header): Dia drops a tab's
-    // toolbar when another tab shows, and with it whatever is in it, so the item would be gone for good. And
-    // the panel it went into: once Dia drops that toolbar, the item reports no parent, yet XAML still counts
-    // it as that panel's child and won't let it go anywhere else until it's taken out there.
-    mux::UIElement keep{nullptr};
-    muxc::Panel keepIn{nullptr};
-};
-// Dia owns the native address host's visibility. Each Arc mode supplies its own empty-tab pill.
-struct ArcState {
-    winrt::weak_ref<muxc::Grid> paging;     // Dia's SpacePagingRoot (sidebar grid)
-    winrt::weak_ref<muxc::Grid> bar;        // our two rows
-    winrt::weak_ref<muxc::Panel> left, right, url;
-    winrt::weak_ref<muxc::Grid> header;     // Dia's WindowDragHeader (logo row); left/right live in it
-    HiddenAddress display;  // the pill's address text (AddressRichEditBox)
-    mux::FrameworkElement trailing{nullptr};
-    SavedProp trailingHit, trailingOpacity;
-    winrt::weak_ref<muxc::TextBlock> label;  // our domain-only text drawn over the pill
-    bool swapped = false;                     // just took over a new tab's controls
-    std::vector<std::pair<winrt::weak_ref<muxc::Control>, muxm::Brush>> tint;  // Dia's site-tinted icon colors
-    // Icons inside the buttons that Dia colored directly: (icon, property, Dia's value)
-    std::vector<std::tuple<winrt::weak_ref<mux::DependencyObject>, mux::DependencyProperty, wf::IInspectable>> iconTint;
-    bool hover = false, trailingShown = true; // pointer over the pill; ☆ / ⋯ currently visible
-    std::vector<std::pair<winrt::weak_ref<mux::FrameworkElement>, int>> shifted;  // Dia rows we moved down
-    std::vector<Moved> moved;               // the active tab's toolbar items, currently in our rows
-    winrt::weak_ref<mux::FrameworkElement> source;  // the active tab's (now emptied) toolbar
-    // Dia header values we changed to line the row up (logo icon, panel placement): put back on off.
-    std::vector<std::tuple<winrt::weak_ref<mux::DependencyObject>, mux::DependencyProperty, wf::IInspectable>> headerStyle;
-    winrt::weak_ref<mux::FrameworkElement> overflowWatched;
-    // The space name up in the toolbar (the title bar that comes down with Hide toolbar): its sizes in the
-    // sidebar header (Dia's), put back when it goes home; whether it's up there; given up if XAML refused.
-    std::vector<SavedProp> spaceSaved;
-    bool spaceUp = false, spaceFailed = false;
-    // ☆ / ⋯ moved so ⋯ sits flush in the pill's corner: the stack, and Dia's own RenderTransform for it.
-    winrt::weak_ref<mux::UIElement> flushed;
-    muxm::Transform flushedTransform{nullptr};
-    // Dia's address field stays in its toolbar: moving its ☆ / ⋯ buttons out of their tree leaves them
-    // dead (Click still fires but no menu opens). Only the buttons are drawn over the pill (FlushArcTrailing).
-    winrt::weak_ref<mux::FrameworkElement> address;
-    muxm::Transform addressTransform{nullptr};  // Dia's own values, put back when it's returned
-    double addressMaxWidth = 0;
-    winrt::weak_ref<mux::UIElement> addressHit;  // Dia's text/title hit area, made click-through
-    std::vector<winrt::hstring> addressKeys;      // sidebar brushes we added to the field's resources
-    std::vector<winrt::weak_ref<mux::UIElement>> noFocusRing;  // ☆ / ⋯ without a focus ring in the pill
-    std::vector<std::pair<winrt::weak_ref<mux::UIElement>, int>> zSaved;  // paint order we changed (Dia's z)
-};
-static thread_local std::map<InstanceHandle, ArcState> t_arc;
+thread_local std::map<InstanceHandle, ArcState> t_arc;
 
-static mux::FrameworkElement FindInRoot(const wchar_t* name, const mux::XamlRoot& root) {
+mux::FrameworkElement FindInRoot(const wchar_t* name, const mux::XamlRoot& root) {
     for (auto h : FindNodes(name))
         if (auto fe = Obj<mux::FrameworkElement>(h); fe && fe.XamlRoot() == root) return fe;
     return nullptr;
 }
 
-static mux::FrameworkElement FindByName(const mux::DependencyObject& under, const wchar_t* name) {
+mux::FrameworkElement FindByName(const mux::DependencyObject& under, const wchar_t* name) {
     return FindVisual(under, [name](const mux::DependencyObject& d) {
         auto fe = d.try_as<mux::FrameworkElement>();
         return fe && fe.Name() == name;
@@ -2657,7 +2409,7 @@ static void UpdateArcTrailing(ArcState& st, bool animate) {
 // ☆ / ⋯ flush with the pill: Dia lays them out for its toolbar, which leaves ⋯ off-center in the pill
 // (touching the bottom, a gap above and a wider one on the right). Move the pair so ⋯ keeps the same
 // small inset from the top, bottom and right edges, with corners that follow the pill's.
-static void FlushArcTrailing(ArcState& st) {
+void FlushArcTrailing(ArcState& st) {
     auto url = st.url.get().try_as<mux::FrameworkElement>();
     auto host = url ? ArcHost(st) : nullptr;
     auto trailing = host ? FindByName(host, L"UrlBarTrailingStack").try_as<muxc::Panel>() : nullptr;
@@ -2826,7 +2578,7 @@ static void UpdateArcLabel(ArcState& st) {
 }
 
 // Opens Dia's command bar exactly like its own Ctrl+L shortcut does.
-static void OpenCommandBar() {
+void OpenCommandBar() {
     INPUT in[4] = {};
     for (auto& i : in) i.type = INPUT_KEYBOARD;
     in[0].ki.wVk = VK_CONTROL;
@@ -3029,7 +2781,7 @@ static void AttachDisplay(ArcState& st, const mux::FrameworkElement& address) {
 
 // Dia keeps a separate toolbar for every tab. Find the one belonging to the tab on screen; if its
 // items are still in it (you just switched tabs), give the previous tab its items back and borrow these.
-static bool ToolbarReadyForMove(const mux::FrameworkElement& bar) {
+bool ToolbarReadyForMove(const mux::FrameworkElement& bar) {
     struct Pending { winrt::weak_ref<mux::FrameworkElement> bar; double since = 0; };
     static thread_local std::vector<Pending> pending;
     std::erase_if(pending, [](auto& p) { return !p.bar.get(); });
@@ -3354,8 +3106,6 @@ static bool SidebarDocked(const mux::XamlRoot& root) {
     return true;
 }
 
-static bool InNewTabMode();
-
 // Puts a bar we sized back to Dia's own layout (Dia positions it itself each time it opens).
 static void UnplaceCommandBar(const mux::FrameworkElement& layout, const mux::FrameworkElement& bar) {
     if (layout.MaxWidth() > kCenteredWidth) return;  // not ours
@@ -3459,7 +3209,7 @@ static void LiftCommandBar(const mux::FrameworkElement& layout, double x, double
 }
 
 // Every pass: let go of the card once Dia removed its popover, or give it back if the sidebar docked.
-static void CheckLiftedBar() {
+void CheckLiftedBar() {
     if (!t_lift.popup) return;
     auto layout = t_lift.layout.get();
     auto from = t_lift.from.get();
@@ -3539,7 +3289,7 @@ static void ThemePopover(const mux::FrameworkElement& layout) {
     if (layout.RequestedTheme() != want) layout.RequestedTheme(want);
 }
 
-static void UnthemePopovers() {
+void UnthemePopovers() {
     for (auto& [id, t] : t_popoverThemes)
         if (auto l = t.layout.get()) l.RequestedTheme(t.dia);
     t_popoverThemes.clear();
@@ -3635,7 +3385,7 @@ static void PlaceCommandBar(const mux::FrameworkElement& layout) {
 
 // place: also place every popover now (else only newly found ones are hooked and placed; after that they're
 // placed when Dia moves, sizes, shows or hides them).
-static void HookCommandBarPopovers(bool place) {
+void HookCommandBarPopovers(bool place) {
     static thread_local unsigned long long t_lastPopoverRev = 0;
     unsigned long long rev = Engine_TreeRevision();
     if (!place && rev == t_lastPopoverRev) return;
@@ -3662,7 +3412,7 @@ static void HookCommandBarPopovers(bool place) {
     }
 }
 
-static void ResetCommandBars() {
+void ResetCommandBars() {
     UnliftCommandBar();
     for (auto& [w, orig] : t_raised)
         if (auto l = w.get()) muxc::Canvas::SetZIndex(l, orig);
@@ -3678,17 +3428,12 @@ static void ResetCommandBars() {
     }
 }
 
-static void UpdateAddressField();
 static thread_local bool t_adoptPending = false;
 static thread_local winrt::event_token t_adoptToken{};
 
-static void UpdateArcBar();
 // Dia shows a tab by inserting that tab's view (with its own toolbar) and dropping the previous one.
 // Swap our sidebar controls over right before the next frame is drawn, so no stale or half-styled
 // frame is ever shown.
-static void StyleStartPages();
-static void UpdateArcWindows();
-static void UpdateAddressBars();
 static void ScheduleArcAdopt() {
     if (t_adoptPending || (!Engine_TweakOn(L"arcUrlBar") && !Engine_TweakOn(L"floatingNewTab"))) return;
     t_adoptPending = true;
@@ -3739,10 +3484,6 @@ static void ScheduleSettingsScan() {
     });
 }
 
-static void ScheduleTitleBar();
-static void ScheduleNewTabEffect();
-static void ScheduleLastTabCheck();
-static void NoteTabView();
 void Ui_ElementAdded(const std::wstring& name) {
     // Inject "Patches" into Dia's Settings sidebar on the next frame (never mutate MenuItems synchronously inside OnVisualTreeChange).
     if (name == L"advanced") ScheduleSettingsScan();
@@ -3768,7 +3509,7 @@ void Ui_ElementAdded(const std::wstring& name) {
         name == L"TabStripContentHost" || name == L"SpacePagingScrollViewer") ScheduleTitleBar();
 }
 
-static void UpdateArcBar() {
+void UpdateArcBar() {
     bool on = ArcSidebarOn();
     if (!on) {
         for (auto& [h, st] : t_arc) ArcOff(st);
@@ -3821,66 +3562,13 @@ static void UpdateArcBar() {
 // window. Dia's loading bar is hidden (tweaks.conf). With the sidebar open, its toggle sits in the
 // sidebar header right after Dia's logo (UpdateArcWinHeaders).
 
-struct ArcWinBar {
-    winrt::weak_ref<muxc::Grid> toolbar;             // our strip (diatweaksArcWinStrip)
-    // Held: it lives in a tab's toolbar (PlaceArcWinStrip), which Dia may drop with its tab before the
-    // strip has moved on to the next one.
-    muxc::Grid hold{nullptr};
-    winrt::weak_ref<muxc::Panel> in;                 // the tab toolbar it's in
-    winrt::weak_ref<muxc::Grid> group;               // Dia's ContentGroup, which holds it
-    ArcState st;                                     // Dia's controls, moved into the strip
-    winrt::weak_ref<muxc::Border> pill;              // our hover background behind the site
-    // Our site-only text. Held: a weak reference to a TextBlock can stop resolving while it is still in the
-    // strip (see UpdateArcLabel), and the strip would then stop laying out.
-    muxc::TextBlock label{nullptr};
-    HiddenAddress display;  // Dia's address text (AddressRichEditBox)
-    // Dia's page buttons (☆, ⋯, ...), each slid to its spot in the group: (button, Dia's own transform)
-    std::vector<std::pair<winrt::weak_ref<mux::FrameworkElement>, muxm::Transform>> moved;
-    muxc::StackPanel spaced{nullptr};
-    muxc::Border siteGap{nullptr};
-    // Copy link moved ahead of ☆ in `spaced`, so it sits before the site: (the button, its index in Dia's order)
-    winrt::weak_ref<mux::UIElement> reordered;
-    uint32_t reorderedFrom = 0;
-    SavedProp nativeSpacing, stackColumn, stackSpan, stackAlignment, stackMargin;
-    bool hover = false;
-    // Dia's field (AssistantBarHost) clipped to the centered group, so only the group takes the pointer
-    // (hover, click): (field, Dia's own clip)
-    mux::FrameworkElement clipped{nullptr};
-    SavedProp fieldClip;
-    // Dia lets ☆ / ⋯ take clicks only while it sees the pointer over its field; in the group they always
-    // do. (the row, Dia's binding / value for it)
-    mux::FrameworkElement trailingHit{nullptr};
-    SavedProp trailingHitSaved, trailingOpacity;
-    int64_t trailingHitToken = 0, trailingOpacityToken = 0;
-    SavedProp hiddenBookmark, hiddenCopyLink;
-    winrt::weak_ref<mux::FrameworkElement> watchedBookmark, watchedCopyLink, watchedSiteMenu;
-    int64_t bookmarkVisToken = 0, copyLinkVisToken = 0, siteMenuVisToken = 0;
-    double stackInset = 0, lastStackLeft = -1;
-    bool stackInsetMeasured = false;
-    // The buttons' widths the group is centered with (see LayoutArcWin): Dia hides and re-shows them one
-    // by one on every page load, and recentering on each step made the bar twitch. A new set is taken
-    // once it has held still (settleL/R since settleSince).
-    double centerL = -1, centerR = -1, settleL = -1, settleR = -1;
-    uint64_t settleSince = 0;
-    // A local file's path and what fits of it (see LayoutArcWin), for the room it was fitted to.
-    std::wstring pathFull, pathShown;
-    double pathRoom = -1;
-};
-static thread_local std::map<InstanceHandle, ArcWinBar> t_arcWin;
+thread_local std::map<InstanceHandle, ArcWinBar> t_arcWin;
 
-    // Bookmark in ⋯ menu: while Dia's bookmark editor is open, the hidden ☆ it's anchored to stays shown (no
-// width, see-through): the editor closes as soon as its anchor is collapsed. (EndBookmarkPress puts it back.)
-struct BookmarkPress {
-    winrt::weak_ref<mux::FrameworkElement> star;
-    SavedProp minW, maxW, op, hit, margin;
-    ULONGLONG since = 0;
-};
-static thread_local BookmarkPress t_bookmarkPress;
-static bool BookmarkPressing(const mux::FrameworkElement& fe) {
+thread_local BookmarkPress t_bookmarkPress;
+bool BookmarkPressing(const mux::FrameworkElement& fe) {
     auto s = t_bookmarkPress.star.get();
     return fe && s && s == fe;
 }
-
 
 static void RestoreArcWinSpacing(ArcWinBar& b) {
     uint32_t index;
@@ -3969,7 +3657,7 @@ static std::wstring RelaySite() {
 
 static void LayoutArcWin(ArcWinBar& b);
 
-static void LayoutArcWinSafe(const std::function<bool(const ArcWinBar&)>& which) {
+void LayoutArcWinSafe(const std::function<bool(const ArcWinBar&)>& which) {
     for (auto& [h, b] : t_arcWin)
         if (which(b)) {
             try {
@@ -4367,8 +4055,6 @@ static void LayoutArcWin(ArcWinBar& b) {
     if (pill.Background() != fill) pill.Background(fill);
 }
 
-static HWND TopWindowFor(const mux::XamlRoot& root);
-
 static void BuildArcWin(ArcWinBar& b, const muxc::Grid& group) {
     // The strip: [toggle back forward reload] [address field] [page buttons], over the selected tab's toolbar
     // (put in it by PlaceArcWinStrip, once there is one).
@@ -4610,7 +4296,7 @@ static void HideOtherArcWinBars() {
                              t_arcWinHiddenBars.end());
 }
 
-static void UpdateArcWindows() {
+void UpdateArcWindows() {
     if (!ArcWindowsOn()) {
         if (t_arcWin.empty() && t_arcWinHeaders.empty() && t_arcWinHiddenBars.empty()) return;
         for (auto& [w, o] : t_arcWinHiddenBars)
@@ -4683,8 +4369,7 @@ static void UpdateArcWindows() {
 
 // Return the old mode's controls and bindings before the new mode borrows them.
 // Otherwise Sidebar can save Centered's empty text clip as Dia's original value.
-static void UpdateCaptionTrim();
-static void UpdateAddressBars() {
+void UpdateAddressBars() {
     if (Engine_TweakOn(L"arcUrlBar") || !ToolbarSidebar()) {
         RestoreAllDefaultTrailing();
         for (auto& [id, state] : t_fieldHover) state.over = false;
@@ -4724,7 +4409,7 @@ static void RestoreStartPages() {
     t_start.clear();
 }
 
-static void StyleStartPages() {
+void StyleStartPages() {
     // Dia's New Tab page is left exactly as Dia draws it (restyling it broke it); this only undoes any
     // earlier restyle.
     if (true) {
@@ -4785,13 +4470,13 @@ static thread_local std::vector<HiddenLayer> t_newTabEffects;
 static thread_local bool t_newTabEffectPending = false;
 static thread_local winrt::event_token t_newTabEffectToken{};
 
-static bool InPopover(mux::DependencyObject d) {
+bool InPopover(mux::DependencyObject d) {
     for (; d; d = muxm::VisualTreeHelper::GetParent(d))
         if (auto a = d.try_as<mux::FrameworkElement>(); a && a.Name() == L"PopoverLayoutRoot") return true;
     return false;
 }
 
-static void UpdateNewTabEffect() {
+void UpdateNewTabEffect() {
     if (!Engine_TweakOn(L"stillNewTab")) {
         for (auto& x : t_newTabEffects)
             if (auto e = x.el.get()) e.Visibility(x.vis);
@@ -4822,7 +4507,7 @@ static void UpdateNewTabEffect() {
     }
 }
 
-static void ScheduleNewTabEffect() {
+void ScheduleNewTabEffect() {
     if (t_newTabEffectPending || !Engine_TweakOn(L"stillNewTab")) return;
     t_newTabEffectPending = true;
     t_newTabEffectToken = muxm::CompositionTarget::Rendering([](auto&&, auto&&) {
@@ -4841,7 +4526,7 @@ static void ScheduleNewTabEffect() {
 // or search query directly in a new foreground tab through Dia's own launch handler (the path external links
 // take, see RedirectLaunchToSelf), never showing the New Tab page or its white flash.
 
-static bool FloatingNewTabOn() { return Engine_TweakOn(L"floatingNewTab") && !Engine_Disabled(); }
+bool FloatingNewTabOn() { return Engine_TweakOn(L"floatingNewTab") && !Engine_Disabled(); }
 
 static std::atomic<bool> g_newTabMode{false};
 static std::atomic<bool> g_newTabClearOnOpen{false};
@@ -4851,7 +4536,7 @@ static std::atomic<double> g_newTabTriggeredAt{-1e9};
 static thread_local winrt::weak_ref<mux::FrameworkElement> t_newTabLayout;
 static thread_local std::set<void*> t_hookedCommandBars;
 
-static bool InNewTabMode() {
+bool InNewTabMode() {
     if (!FloatingNewTabOn()) return false;
     if (!g_newTabMode.load()) return false;
     if (!g_newTabLayoutVisible.load() && NowMs() - g_newTabTriggeredAt.load() > 1500) {
@@ -5092,7 +4777,6 @@ static void OpenInNewTabDirect(const std::wstring& rawInput) {
 void Ui_OpenInNewTab(const std::wstring& text) { OpenInNewTabDirect(text); }
 
 static void SendKeys(std::initializer_list<std::pair<WORD, bool>> keys);
-static void AfterFrames(int frames, std::function<void()> fn);
 
 // Extracts the target URL or query from a suggestion row inside CommandBarContainerRoot.
 // Sets isSwitchToTab=true when the row is a "Switch to tab" action (which Dia should handle natively).
@@ -5441,7 +5125,7 @@ static LRESULT CALLBACK FloatingNewTabKeyProc(int code, WPARAM wp, LPARAM lp) {
     return CallNextHookEx(nullptr, code, wp, lp);
 }
 
-static void UpdateFloatingNewTabHook() {
+void UpdateFloatingNewTabHook() {
     bool on = FloatingNewTabOn();
     if (!on && g_newTabMode.load()) ResetNewTabMode();
     if (!g_newTabKeyThread) {
@@ -5501,7 +5185,7 @@ static void SendKeys(std::initializer_list<std::pair<WORD, bool>> keys) {
     SendInput((UINT)in.size(), in.data(), sizeof(INPUT));
 }
 
-static void AfterFrames(int frames, std::function<void()> fn) {
+void AfterFrames(int frames, std::function<void()> fn) {
     auto token = std::make_shared<winrt::event_token>();
     auto left = std::make_shared<int>(frames);
     *token = muxm::CompositionTarget::Rendering([token, left, fn](auto&&, auto&&) {
@@ -5548,42 +5232,7 @@ static mux::FrameworkElement CommandBarIn(const mux::FrameworkElement& layout) {
 // layout (a toolbar in each pane, in the sidebar's colors): while more than one pane shows, the toolbar
 // goes back to its pane (TitleBarMoveOn is off then, and the rules have state!=split).
 
-struct TopTabCanvasOffset {
-    muxc::Canvas el{nullptr};
-    SavedProp margin;
-    int64_t token = 0;
-    bool changing = false;
-};
-
-struct TitleBarState {
-    winrt::weak_ref<muxc::Grid> main;       // the window grid holding ContentGroup
-    muxc::Grid host{nullptr};               // our row
-    winrt::weak_ref<mux::FrameworkElement> bar;   // the toolbar we moved
-    winrt::weak_ref<muxc::Grid> from;       // its pane's NavigationChromeHost
-    uint32_t index = 0;
-    double rowMax = 0;                      // that pane's toolbar row's MaxHeight, as Dia had it (its Height
-    // is held by Dia, so the row is capped at 0 instead). Held strongly: a weak reference to a
-    // RowDefinition doesn't resolve, which left the row at 0 (no toolbar) after the tweak went off.
-    muxc::RowDefinition row{nullptr};
-    double barHeight = 0;                   // the toolbar's height in its pane: our row's MinHeight
-    // The sidebar's top row (menu, space name, tab search), lifted as far as the toolbar so they stay level.
-    winrt::weak_ref<mux::FrameworkElement> header;
-    mux::Thickness headerDia{}, headerOurs{};  // its margin as Dia had it, and as we set it
-    bool headerLifted = false;
-    // Top tabs: borrow the whole native paging scroller (tabs, spaces and Tidy), not individual tabs.
-    winrt::weak_ref<muxc::ScrollViewer> tabs;
-    winrt::weak_ref<muxc::Panel> tabsFrom;
-    uint32_t tabsIndex = 0;
-    SavedProp tabsRow, toolbarGridRow, topBarMargin;
-    mux::Thickness topBarBase{};
-    muxc::StackPanel chrome{nullptr};
-    winrt::weak_ref<muxc::Canvas> chromeFrom;
-    std::vector<std::pair<muxc::Button, uint32_t>> chromeButtons;
-    std::vector<TopTabCanvasOffset> tabCanvases;
-    double tabCanvasInset = 0;
-    std::vector<SavedProp> compact;
-};
-static thread_local std::vector<TitleBarState> t_titleBars;
+thread_local std::vector<TitleBarState> t_titleBars;
 
 static void RestoreTitleCompact(TitleBarState& st) {
     for (auto it = st.compact.rbegin(); it != st.compact.rend(); ++it) PutBack(*it);
@@ -6008,7 +5657,7 @@ static void RemoveTitleBar(TitleBarState& st) {
     st.host = nullptr;
 }
 
-static void UpdateTitleBar() {
+void UpdateTitleBar() {
     if (!TitleBarMoveOn()) {
         for (auto& st : t_titleBars) RemoveTitleBar(st);
         if (!t_titleBars.empty()) Log("title bar: off");
@@ -6156,7 +5805,7 @@ static void UpdateTitleBar() {
 static thread_local bool t_titlePending = false;
 static thread_local winrt::event_token t_titleToken{};
 // A tab's view (with its own toolbar) just came in: move its toolbar up before the frame is drawn.
-static void ScheduleTitleBar() {
+void ScheduleTitleBar() {
     if (t_titlePending || !TitleBarMoveOn()) return;
     t_titlePending = true;
     t_titleToken = muxm::CompositionTarget::Rendering([](auto&&, auto&&) {
@@ -6354,8 +6003,6 @@ static int PressOnEmptySidebar(const mux::DependencyObject& source, const mux::U
     return kind;
 }
 
-static HWND TopWindowFor(const mux::XamlRoot& root);
-
 static void UpdateSidebarNoDrag() {
     if (!ArcSidebarOn() && !ArcWindowsOn()) return;  // (checked again on each press: off gives Dia its drag back)
     for (auto h : FindNodes(L"SpacesScrollViewer")) {
@@ -6380,7 +6027,7 @@ static void UpdateSidebarNoDrag() {
     }
 }
 
-static void HookSidebarNewTabButtons() {
+void HookSidebarNewTabButtons() {
     if (!FloatingNewTabOn()) return;
     static thread_local unsigned long long t_lastNewTabBtnRev = 0;
     unsigned long long rev = Engine_TreeRevision();
@@ -6598,7 +6245,7 @@ static int OrdinaryTabCount(const muxc::Panel& panel) {
 }
 
 static thread_local double t_viewAddedAt = -1e9;  // when Dia last put another tab's page on screen
-static void NoteTabView() { t_viewAddedAt = NowMs(); }
+void NoteTabView() { t_viewAddedAt = NowMs(); }
 
 // Dia moves to a pinned tab at once but keeps the closed tab's row for its ~200 ms animation. When the only
 // ordinary tab, on screen until now, was asked to close and another page comes in, that's it closed. (The pinned
@@ -6614,7 +6261,6 @@ static bool LastTabClosing(const muxc::Panel& panel, const LastTabState& st, dou
 }
 
 static thread_local int t_lastTabFrames = 0;  // frames still to check on
-static void CheckLastTabClosed();
 static void CheckLastTabNextFrame() {
     if (t_lastTabPending) return;
     t_lastTabPending = true;
@@ -6628,7 +6274,7 @@ static void CheckLastTabNextFrame() {
 
 // A tab's view came in (Dia switches tabs): look before each of the next frames is drawn, so the new
 // tab is opened as soon as Dia jumps to a pinned one.
-static void ScheduleLastTabCheck() {
+void ScheduleLastTabCheck() {
     if (!FloatingNewTabOn()) return;
     t_lastTabFrames = 20;
     CheckLastTabNextFrame();
@@ -6645,7 +6291,7 @@ static bool PressNewTabButton(const muxc::Panel& tabs) {
     return true;
 }
 
-static void CheckLastTabClosed() {
+void CheckLastTabClosed() {
     if (!FloatingNewTabOn()) {
         t_lastTab.clear();
         return;
@@ -6712,32 +6358,7 @@ static void CheckLastTabClosed() {
 // (InputNonClientPointerSource), so a click on the empty spot would still minimize or close Dia. While
 // hidden, those regions are cleared; Dia's latest ones are put back when the buttons return.
 
-namespace mui = winrt::Microsoft::UI::Input;
-
-struct CaptionState {
-    winrt::weak_ref<mux::FrameworkElement> grid;  // the grid holding Dia's three buttons
-    mui::InputNonClientPointerSource src{nullptr};
-    std::map<int, std::vector<winrt::Windows::Graphics::RectInt32>> saved;  // Dia's regions
-    winrt::event_token token{};
-    bool hidden = false, self = false;
-    // Window-drag (caption) areas Dia registers for the toolbar's empty space. With the toolbar hidden
-    // the page sits there, so they're trimmed back to the sidebar (pageLeft, in window pixels).
-    std::vector<winrt::Windows::Graphics::RectInt32> diaCaption;
-    bool captionTrimmed = false;
-    int pageLeft = 0;
-    double restBarTop = std::numeric_limits<double>::quiet_NaN();  // the toolbar strip's top at rest (DIPs)
-    // Arc (Windows): the strip's empty space is a window-drag (caption) area, as in Arc's title bar.
-    // Dia's own caption areas (kept, put back when off) and the full set we applied.
-    std::vector<winrt::Windows::Graphics::RectInt32> arcDia, arcApplied;
-    bool arcOn = false;
-    // Arc URL bar in the sidebar: the header's buttons added to the title bar's passthrough (clickable) areas.
-    // Dia's own areas (kept, put back when off) and the set we applied.
-    std::vector<winrt::Windows::Graphics::RectInt32> passDia, passApplied;
-    bool passOn = false;
-    // The top resize border's hit-test window, hooked to hold resizing back while the toolbar hides (HookTopResize).
-    HWND resizeSink = nullptr;
-};
-static thread_local std::map<InstanceHandle, CaptionState> t_caption;
+thread_local std::map<InstanceHandle, CaptionState> t_caption;
 static const mui::NonClientRegionKind kButtonKinds[] = {
     mui::NonClientRegionKind::Close, mui::NonClientRegionKind::Minimize, mui::NonClientRegionKind::Maximize};
 
@@ -6757,7 +6378,7 @@ void ProbeRegions(std::ostringstream& o) {
     }
 }
 
-static void TrimCaption(CaptionState& c) {
+void TrimCaption(CaptionState& c) {
     if (!c.src) return;
     auto rects = c.src.GetRegionRects(mui::NonClientRegionKind::Caption);
     std::vector<winrt::Windows::Graphics::RectInt32> keep;
@@ -6775,7 +6396,7 @@ static void TrimCaption(CaptionState& c) {
     c.captionTrimmed = true;
 }
 
-static void UntrimCaption(CaptionState& c) {
+void UntrimCaption(CaptionState& c) {
     if (!c.src || !c.captionTrimmed) return;
     c.self = true;
     c.src.SetRegionRects(mui::NonClientRegionKind::Caption, c.diaCaption);
@@ -6850,7 +6471,7 @@ static void FindCaptions() {
 
 // The hidden toolbar's slide: quick coming down, a little slower going away.
 static const double kShowMs = 130, kHideMs = 180;
-static double SlideMs(bool show) { return show ? kShowMs : kHideMs; }
+double SlideMs(bool show) { return show ? kShowMs : kHideMs; }
 
 // Show or hide one window's buttons. `animate`: they slide up and back down by `dist` (the toolbar's
 // height) with the toolbar, in its time and easing, fading as they go.
@@ -7013,8 +6634,6 @@ static LRESULT CALLBACK TopResizeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UI
     return DefSubclassProc(h, msg, wp, lp);
 }
 
-static HWND TopWindowFor(const mux::XamlRoot& root);
-
 static void HookTopResize(CaptionState& c, const mux::XamlRoot& root) {
     if (c.resizeSink && IsWindow(c.resizeSink)) return;
     c.resizeSink = nullptr;
@@ -7036,7 +6655,6 @@ static void HookTopResize(CaptionState& c, const mux::XamlRoot& root) {
 // with the window buttons, and goes back to Dia's gap as it hides. The sidebar's top row (logo, back,
 // forward) sits up at the strip's middle all the time, so it's level with the toolbar when that comes down
 // and nothing in the sidebar jumps.
-static bool IsPeekRoot(const mux::XamlRoot& root);
 
 struct TitleGap {
     double buttonsTop = std::numeric_limits<double>::quiet_NaN();  // the window buttons' top at rest
@@ -7052,7 +6670,7 @@ static bool TitleGapWanted() {
 }
 
 // The gap to close in this window (0: none), from where the page area starts and the window buttons' top.
-static double TitleGapFor(const mux::FrameworkElement& group, double groupTop) {
+double TitleGapFor(const mux::FrameworkElement& group, double groupTop) {
     if (!TitleGapWanted()) return 0;
     auto root = group.XamlRoot();
     if (!root || IsPeekRoot(root)) return 0;
@@ -7153,7 +6771,7 @@ static double BoxMid(const mux::FrameworkElement& b) {
     return box.TransformToVisual(nullptr).TransformPoint({0, (float)(box.ActualHeight() / 2)}).Y;
 }
 
-static void AlignSidebarHeader() {
+void AlignSidebarHeader() {
     bool on = Engine_TweakOn(L"toolbarHeight") || TitleBarOn() || Engine_TweakOn(L"arcUrlBar") ||
               Engine_TweakOn(L"hideToolbar");
     t_headerAligned.erase(std::remove_if(t_headerAligned.begin(), t_headerAligned.end(), [](auto& w) { return !w.get(); }),
@@ -7252,7 +6870,7 @@ static void KeepCaptionAbove(const mux::FrameworkElement& grid, const mux::Frame
 // For the "Hide window buttons" tweak (no animation) and for windows with no hidden toolbar.
 // barShift: how far the window's hidden toolbar is moved from where it rests (0 if it isn't managed, NaN
 // mid-slide).
-static void UpdateCaptionButtons(const std::function<bool(const mux::FrameworkElement&)>& toolbarHidden,
+void UpdateCaptionButtons(const std::function<bool(const mux::FrameworkElement&)>& toolbarHidden,
                                  const std::function<double(const mux::FrameworkElement&)>& barShift) {
     FindCaptions();
     bool always = Engine_TweakOn(L"hideWindowButtons");
@@ -7475,7 +7093,7 @@ static thread_local winrt::event_token t_renderToken{};
 static thread_local bool t_renderHooked = false;
 // (The slide takes SlideMs: see SetCaptionHidden.)
 
-static double NowMs() {
+double NowMs() {
     LARGE_INTEGER f, c;
     QueryPerformanceFrequency(&f);
     QueryPerformanceCounter(&c);
@@ -7565,7 +7183,7 @@ static void UpdateShortAddressCentering() {
     }
 }
 
-static void UpdateThinToolbar() {
+void UpdateThinToolbar() {
     double height = RequestedPaneHeight();
     for (auto it = t_thinRows.begin(); it != t_thinRows.end();) {
         auto row = it->second.row.get();
@@ -7700,14 +7318,11 @@ static bool FocusWithin(const mux::FrameworkElement& bar) {
     return false;
 }
 
-static void UpdateCaptionsForToolbar();
-
 // Peek's preview is a Dia window shown clipped to its page: its toolbar stays where Dia puts it (so the
 // page is laid out plainly under it, and the clip cuts the toolbar away).
-static HWND TopWindowFor(const mux::XamlRoot& root);
 static HWND t_peekWindow = nullptr;
 void Ui_SetPeekWindow(HWND w) { t_peekWindow = w; }
-static bool IsPeekRoot(const mux::XamlRoot& root) { return t_peekWindow && root && TopWindowFor(root) == t_peekWindow; }
+bool IsPeekRoot(const mux::XamlRoot& root) { return t_peekWindow && root && TopWindowFor(root) == t_peekWindow; }
 static bool PeekWindowShown() { return t_peekWindow != nullptr; }
 
 // Peek's preview window can't be resized, maximized or minimized (its edges, a double-click, Win+Up...).
@@ -7728,7 +7343,7 @@ bool Ui_PeekFixedSize(HWND w) {
     }
 }
 
-static void UpdateHiddenToolbar() {
+void UpdateHiddenToolbar() {
     UpdateThinToolbar();
     bool hide = Engine_TweakOn(L"hideToolbar") || ArcSidebarOn();
     bool show = (Engine_TweakOn(L"hideToolbar") && Engine_Hover()) ||
@@ -8003,7 +7618,7 @@ static void TrimSink(HWND top, bool trim, int pageLeftPx) {
 }
 
 // The top-level window owning this XAML root. Multiple windows can have the same client size.
-static HWND TopWindowFor(const mux::XamlRoot& root) {
+HWND TopWindowFor(const mux::XamlRoot& root) {
     if (!root) return nullptr;
     try {
         auto environment = root.ContentIslandEnvironment();
@@ -8390,7 +8005,7 @@ static void UpdateArcHeaderPassthrough(CaptionState& c, const mux::XamlRoot& roo
 }
 
 // While a window's toolbar is hidden, its old drag areas over the page are trimmed away.
-static void UpdateCaptionTrim() {
+void UpdateCaptionTrim() {
     for (auto& [h, c] : t_caption) {
         auto grid = c.grid.get();
         if (!grid || !c.src) continue;
@@ -8422,7 +8037,7 @@ static void UpdateCaptionTrim() {
 }
 
 // Window buttons follow the toolbar: they fade out as it slides away and back in as it comes back.
-static void UpdateCaptionsForToolbar() {
+void UpdateCaptionsForToolbar() {
     UpdateCaptionButtons([](const mux::FrameworkElement& grid) {
         auto root = grid.XamlRoot();
         for (auto& [h, a] : t_bars) {
@@ -8580,7 +8195,7 @@ void Ui_ForgetBinding(InstanceHandle h, const std::wstring& prop) { t_savedBindi
 // Dia keeps them: fields it has dropped (each tab brings its own) are let go as new ones come.
 static thread_local std::vector<winrt::weak_ref<mux::UIElement>> t_addressClickHooked;
 
-static void HookAddressClicks() {
+void HookAddressClicks() {
     // (Centered keeps the address text a display itself and opens its own box on a click.)
     if (!TitleBarMoveOn() || ArcWindowsOn()) return;
     for (auto h : FindNodes(L"AssistantBar")) {
@@ -8753,7 +8368,7 @@ static void HookSiteMenu(const muxc::Button& siteMenu) {
     });
 }
 
-static void UpdateBookmarkInMenu() {
+void UpdateBookmarkInMenu() {
     bool on = BookmarkInMenuOn();
     if (auto star = t_bookmarkPress.star.get()) {
         if (!on || (GetTickCount64() - t_bookmarkPress.since > 800 && !FlyoutOpen(star))) EndBookmarkPress();
@@ -8873,7 +8488,7 @@ static void OpenDownloadFolder() {
     }).detach();
 }
 
-static void UpdateDownloadsFolderButton() {
+void UpdateDownloadsFolderButton() {
     bool on = Engine_TweakOn(L"downloadsFolderButton");
     for (auto h : FindNodes(L"ClearDownloadsButton")) {
         auto clear = Obj<muxc::Button>(h);
@@ -8958,7 +8573,7 @@ static void LiftChatIcon(const muxc::Button& b, bool lift) {
     }
 }
 
-static void UpdateChatButtonHover() {
+void UpdateChatButtonHover() {
     bool chatOn = Engine_TweakOn(L"chatButton");
     std::wstring chat = chatOn ? Engine_TweakValue(L"chatButton") : L"";
     bool iconOnly = chat == L"icon";
@@ -9030,7 +8645,7 @@ static void SizeLoadingClip(const mux::FrameworkElement& element, const muxm::Re
     clip.Rect({0, (float)(height - line), (float)(std::max)(0.0, element.ActualWidth()), (float)line});
 }
 
-static void UpdateLoadingClip() {
+void UpdateLoadingClip() {
     if (!Engine_TweakOn(L"loadingAnimation") || Engine_TweakValue(L"loadingAnimation") != L"simplified") {
         for (auto& state : t_loadingClips)
             if (auto element = state.element.get()) {
@@ -9070,7 +8685,7 @@ struct AddressButtonHover {
 };
 static thread_local std::vector<AddressButtonHover> t_addressButtonHover;
 
-static void UpdateAddressButtonHover() {
+void UpdateAddressButtonHover() {
     for (auto it = t_addressButtonHover.begin(); it != t_addressButtonHover.end();) {
         auto button = it->button.get();
         auto border = it->border.get();
@@ -9111,7 +8726,7 @@ static void UpdateAddressButtonHover() {
 static thread_local std::map<void*, winrt::weak_ref<muxc::UserControl>> t_chatTabRows;
 static thread_local std::vector<std::pair<winrt::weak_ref<muxc::Grid>, winrt::weak_ref<muxc::FontIcon>>> t_chatTabIcons;
 
-static void UpdateTabChatIndicators() {
+void UpdateTabChatIndicators() {
     bool on = Engine_TweakOn(L"tabChatIndicator");
     t_chatTabIcons.erase(std::remove_if(t_chatTabIcons.begin(), t_chatTabIcons.end(),
                                         [](auto& p) { return !p.first.get() || !p.second.get(); }),
@@ -9300,4 +8915,3 @@ std::wstring Ui_HoveredLink(HWND top) {
     }
     return L"";
 }
-
