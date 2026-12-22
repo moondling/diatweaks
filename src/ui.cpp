@@ -597,6 +597,7 @@ bool Ui_Tick() {
         Engine_ForEachNode([&](const NodeRef&) { n++; });
         Log("ui running on thread %lu (%zu elements)", GetCurrentThreadId(), n);
     }
+    PopupLogTick();
     bool changed = false;
     const char* stage = "states";  // which step failed, for the log
     static thread_local int disabledCleanTicks = 0;

@@ -364,6 +364,10 @@ struct CaptionState {
     HWND resizeSink = nullptr;
 };
 
+// ---- provided by ui_popuplog.cpp (TEMPORARY, see there)
+void PopupLogTick();
+void PopupLogMark(const char* what);
+
 // ---- provided by ui.cpp
 bool ShownOnScreen(mux::FrameworkElement fe);
 bool TitleBarMoveWanted(bool split);

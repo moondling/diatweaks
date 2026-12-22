@@ -372,6 +372,13 @@ void HookCommandBarPopovers(bool place) {
             layout.RegisterPropertyChangedCallback(muxc::Canvas::TopProperty(), again);
             layout.RegisterPropertyChangedCallback(mux::UIElement::VisibilityProperty(), again);
             layout.SizeChanged(again);
+            layout.RegisterPropertyChangedCallback(mux::UIElement::VisibilityProperty(), [weak](auto&&...) {
+                try {
+                    auto l = weak.get();
+                    if (l) PopupLogMark(l.Visibility() == mux::Visibility::Visible ? "popover shown" : "popover hidden");
+                } catch (...) {  // (a closing window's elements throw)
+                }
+            });
         }
         if (place || fresh) PlaceCommandBar(layout);
     }

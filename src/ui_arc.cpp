@@ -116,16 +116,19 @@ static bool MoveInto(ArcState& st, const mux::FrameworkElement& el, const muxc::
     m.context = SaveProp(el, mux::FrameworkElement::DataContextProperty());
     auto context = el.DataContext();
     el.DataContext(context);  // command bindings must keep the tab's context while the control is borrowed
+    PopupLogMark("move: control out of its toolbar");
     from.Children().RemoveAt(idx);
     el.Margin(margin);
     el.HorizontalAlignment(halign);
     to.Children().Append(el);
     st.moved.push_back(m);
+    PopupLogMark("move: control in the strip");
     return true;
 }
 
 // Put the items we borrowed back into their tab's toolbar, last moved first so indexes line up.
 static void ReturnMoved(ArcState& st) {
+    PopupLogMark("return moved controls");
     for (auto& [w, brush] : st.tint)
         if (auto c = w.get()) c.Foreground(brush);
     st.tint.clear();
@@ -1763,7 +1766,9 @@ void UpdateArcWindows() {
                     MoveInto(b.st, stack, right, stack.Margin(), mux::HorizontalAlignment::Right);
             HookArcWinHover(src ? FindByName(src, L"AssistantBarHost") : nullptr);
             PlaceArcWinStrip(b);
+            PopupLogMark("swap: layout");
             bar.UpdateLayout();
+            PopupLogMark("swap: done");
         }
         PlaceArcWinStrip(b);
         auto host = FindByName(bar, L"AssistantBarHost");
