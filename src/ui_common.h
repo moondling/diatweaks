@@ -434,6 +434,7 @@ void HookSidebarNewTabButtons();
 void NoteTabView();
 void ScheduleLastTabCheck();
 void CheckLastTabClosed();
+std::wstring ActiveTabTitle(const mux::XamlRoot& root);
 
 // ---- provided by ui_window.cpp
 extern thread_local std::vector<TitleBarState> t_titleBars;

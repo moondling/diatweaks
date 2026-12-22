@@ -1154,6 +1154,15 @@ static void SlideTo(ArcWinBar& b, const mux::FrameworkElement& el, const mux::UI
 }
 
 // The group [☆] [site] [⋯] in the middle of the toolbar.
+// Dia's New Tab page: its own box is in the page, not in a popover.
+static bool OnStartPage(const mux::XamlRoot& root) {
+    for (auto h : FindNodes(L"CommandBarContainerRoot")) {
+        auto box = Obj<mux::FrameworkElement>(h);
+        if (box && box.XamlRoot() == root && !InPopover(box) && box.ActualWidth() >= 1 && ShownOnScreen(box)) return true;
+    }
+    return false;
+}
+
 static void LayoutArcWin(ArcWinBar& b) {
     auto bar = b.toolbar.get();
     auto label = b.label;
@@ -1238,7 +1247,15 @@ static void LayoutArcWin(ArcWinBar& b) {
     }
     // No site (Dia's start page, an empty tab): Arc's "Search or Enter URL…" pill, which opens the
     // command bar (Dia's own field is hidden there, so the pill takes the click itself).
-    if (empty) text = L"Search or Enter URL…";
+    // A chat leaves the field empty too, but has a tab title: that's shown instead.
+    std::wstring title;
+    if (empty && !(cards && ShownOnScreen(cards)) && !OnStartPage(bar.XamlRoot())) {
+        if (reb) title = SiteOnly(reb);
+        if (title.empty()) title = ActiveTabTitle(bar.XamlRoot());
+        if (title == L"New Tab") title.clear();  // (its page isn't up yet)
+    }
+    bool prompt = empty && title.empty();
+    if (empty) text = prompt ? L"Search or Enter URL…" : title;
     // (A long path keeps the shortened text it was given, so it isn't measured again on every pass.)
     bool path = !empty && text.find(L'\\') != std::wstring::npos;
     if (!path) b.pathFull.clear();
@@ -1500,8 +1517,8 @@ static void LayoutArcWin(ArcWinBar& b) {
         if (!trailing.IsHitTestVisible()) trailing.IsHitTestVisible(true);
     }
     static thread_local muxm::Brush clear = muxm::SolidColorBrush(Rgba(0, 0, 0, 0));
-    auto fill = b.hover && empty ? BrushRes(L"SubtleFillColorTertiaryBrush", Rgba(0xff, 0xff, 0xff, 0x0a))
-                : b.hover || empty ? BrushRes(L"SubtleFillColorSecondaryBrush", Rgba(0xff, 0xff, 0xff, 0x0f))
+    auto fill = b.hover && prompt ? BrushRes(L"SubtleFillColorTertiaryBrush", Rgba(0xff, 0xff, 0xff, 0x0a))
+                : b.hover || prompt ? BrushRes(L"SubtleFillColorSecondaryBrush", Rgba(0xff, 0xff, 0xff, 0x0f))
                                    : clear;
     if (pill.Background() != fill) pill.Background(fill);
 }

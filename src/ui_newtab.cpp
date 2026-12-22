@@ -1542,6 +1542,25 @@ static bool TabRowSelected(const muxc::UserControl& row) {
     return b && b.Color().A == 255;
 }
 
+// The title of the tab a window shows. Dia names the window "<space>: <tab title>"; the selected row in the
+// sidebar tells where the title starts (either part can have a ": " of its own).
+std::wstring ActiveTabTitle(const mux::XamlRoot& root) {
+    HWND top = root ? TopWindowFor(root) : nullptr;
+    wchar_t buf[512];
+    int n = top ? GetWindowTextW(top, buf, ARRAYSIZE(buf)) : 0;
+    std::wstring name(buf, n > 0 ? n : 0);
+    if (name.empty()) return name;
+    if (FloatingNewTabOn())  // (the rows are only kept up to date then)
+        for (auto& r : t_lastTabRows) {
+            auto row = r.row.get();
+            if (!row || !row.IsLoaded() || row.XamlRoot() != root || !TabRowSelected(row)) continue;
+            auto title = TabRowTitle(row);
+            if (!title.empty() && (name == title || name.ends_with(L": " + title))) return title;
+        }
+    auto colon = name.find(L": ");
+    return colon == std::wstring::npos ? name : name.substr(colon + 2);
+}
+
 static int DockedTabs(const mux::XamlRoot& root) {
     int n = 0;
     for (auto h : FindNodes(L"DockHost")) {
