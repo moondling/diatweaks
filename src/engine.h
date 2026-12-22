@@ -47,6 +47,9 @@ struct NodeRef {
     std::wstring type, name;
 };
 void Engine_ForEachNode(const std::function<void(const NodeRef&)>& fn);
+// The live elements with that name on the calling UI thread, oldest first (a copy: the caller may change
+// the tree while going through it). Much cheaper than Engine_ForEachNode.
+std::vector<InstanceHandle> Engine_FindNodes(const std::wstring& name);
 // Changes when elements enter/leave the calling UI thread's tree (for weak discovery caches).
 unsigned long long Engine_TreeRevision();
 InstanceHandle Engine_Parent(InstanceHandle h);
@@ -63,8 +66,8 @@ bool Ui_Tick();
 bool Ui_State(const std::wstring& name);
 // Called right after rules that depend on a state were re-applied (e.g. the toolbar was just shown).
 void Ui_StateApplied();
-// Start watching a property the engine overrides, to catch Dia changing it back.
-void Ui_WatchProperty(InstanceHandle h, const std::wstring& prop);
+// Start watching a property the engine overrides, to catch Dia changing it back. False: can't be watched.
+bool Ui_WatchProperty(InstanceHandle h, const std::wstring& prop);
 // Dia's data binding on a property a rule is about to override: kept, put back when the rule lets go
 // (false: none, or the property isn't known), or forgotten once Dia sets a plain value there instead.
 bool Ui_SaveBinding(InstanceHandle h, const std::wstring& prop);

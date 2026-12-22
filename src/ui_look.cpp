@@ -312,7 +312,7 @@ struct AddressSaved {
     std::vector<AddressRun> dia;  // Dia's colors, for Adaptive
 };
 static thread_local std::map<void*, AddressSaved> t_address;
-static thread_local std::set<void*> t_addressHooked;
+static thread_local std::vector<winrt::weak_ref<mux::DependencyObject>> t_addressHooked;
 static winrt::Windows::UI::Color SiteColorFor(mux::DependencyObject d);
 
 static winrt::Windows::UI::Color BrushColor(const muxm::Brush& b, winrt::Windows::UI::Color fallback) {
@@ -340,7 +340,7 @@ static void LookAddressText(const muxc::RichEditBox& box) {
         a.box = winrt::make_weak(box);
         t_address[id] = a;
     }
-    if (t_addressHooked.insert(id).second) {
+    if (FirstSeen(t_addressHooked, box.as<mux::DependencyObject>())) {
         // Dia rewrites the address (and its colors) on navigation and when you leave the field.
         box.TextChanged([](auto&&, auto&&) { ScheduleToolbarLook(); });
         box.LostFocus([](auto&&, auto&&) { ScheduleToolbarLook(); });

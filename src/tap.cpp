@@ -87,6 +87,18 @@ struct Node {
 static std::recursive_mutex g_mx;
 static std::unordered_map<InstanceHandle, Node> g_nodes;
 static std::vector<InstanceHandle> g_roots;
+// Named elements by UI thread and name, oldest first, so a lookup doesn't walk the whole tree.
+static std::map<DWORD, std::unordered_map<std::wstring, std::vector<InstanceHandle>>> g_byName;
+
+static void UnindexNode(InstanceHandle h, const Node& n) {
+    if (n.name.empty()) return;
+    auto t = g_byName.find(n.thread);
+    if (t == g_byName.end()) return;
+    auto e = t->second.find(n.name);
+    if (e == t->second.end()) return;
+    e->second.erase(std::remove(e->second.begin(), e->second.end(), h), e->second.end());
+    if (e->second.empty()) t->second.erase(e);
+}
 
 // ---------------------------------------------------------------- rules
 
@@ -328,6 +340,7 @@ struct Applied {
     std::wstring propName;
     std::wstring valueType;         // resolved WinUI type for re-creating a stale value handle
     bool binding = false;           // Dia's value was a binding, kept in ui.cpp (Ui_SaveBinding)
+    bool watched = false;           // Ui_WatchProperty reports Dia's changes, so Reassert can be slow
 };
 // True while the engine itself changes a property, so the change watchers in ui.cpp ignore it.
 static bool g_selfChange = false;
@@ -462,8 +475,10 @@ static void ApplySetter(InstanceHandle h, const Setter& s) {
         perElem[idx].value = val;
         hr = g_vts->SetProperty(h, val, idx);
     }
-    if (FAILED(hr)) Log("SetProperty %s failed 0x%08lx", Wide2Narrow(s.prop).c_str(), hr);
-    else Ui_WatchProperty(h, s.prop);  // put it back the moment Dia changes it
+    if (FAILED(hr)) {
+        perElem[idx].watched = false;  // keep retrying at the fast rate
+        Log("SetProperty %s failed 0x%08lx", Wide2Narrow(s.prop).c_str(), hr);
+    } else perElem[idx].watched = Ui_WatchProperty(h, s.prop);  // put it back the moment Dia changes it
 }
 
 // Enum values are reported as numbers but created from names.
@@ -551,13 +566,18 @@ static HRESULT SetAppliedProperty(InstanceHandle h, Applied& a) {
     return hr;
 }
 
-// Dia's own code may reset values (e.g. toggling Visibility); re-assert ours.
-static void Reassert() {
+// Dia changed an overridden property while the engine was setting one, when the watchers don't act.
+static thread_local bool t_missedChange = false;
+
+// Dia's own code may reset values (e.g. toggling Visibility); re-assert ours. all: also the properties
+// whose changes are watched (Engine_OnDiaChanged puts those back by itself).
+static void Reassert(bool all) {
     for (auto& [h, props] : g_applied) {
         auto n = g_nodes.find(h);
         if (n == g_nodes.end() || n->second.thread != GetCurrentThreadId()) continue;
         SelfChange guard;
-        for (auto& [idx, a] : props) SetAppliedProperty(h, a);
+        for (auto& [idx, a] : props)
+            if (all || !a.watched) SetAppliedProperty(h, a);
     }
 }
 
@@ -566,21 +586,37 @@ static std::wstring NoSpaces(std::wstring v) {
     return v;
 }
 
+// The same value, however it's written: a thickness or corner radius can be given short in tweaks.conf
+// ("6", or "4,2" for left/right,top/bottom) while the watchers report all four numbers.
+static bool SameValue(const std::wstring& ours, const std::wstring& reported) {
+    std::wstring a = NoSpaces(ours), b = NoSpaces(reported);
+    if (a == b) return true;
+    if (a.empty() || std::count(b.begin(), b.end(), L',') != 3) return false;
+    auto commas = std::count(a.begin(), a.end(), L',');
+    if (commas == 0) return a + L"," + a + L"," + a + L"," + a == b;
+    return commas == 1 && a + L"," + a == b;
+}
+
 // Dia just changed a property a tweak overrides (e.g. its page inset while the sidebar animates).
 // Remember Dia's new value for when the tweak is turned off, and put the tweak's value back right away,
 // in the same frame, so the change never reaches the screen.
 void Engine_OnDiaChanged(InstanceHandle h, const std::wstring& prop, const std::wstring& newText) {
-    if (g_selfChange || !g_vts) return;
+    if (!g_vts) return;
     std::lock_guard<std::recursive_mutex> lk(g_mx);
     auto el = g_applied.find(h);
     if (el == g_applied.end()) return;
+    if (g_selfChange) {
+        for (auto& [i, a] : el->second)
+            if (a.propName == prop && !SameValue(a.ourText, newText)) t_missedChange = true;
+        return;
+    }
     unsigned idx = 0;
     bool hasLocal = false;
     std::wstring vt;
     if (!LookupProp(h, prop, idx, vt, hasLocal)) return;
     auto a = el->second.find(idx);
     if (a == el->second.end()) return;
-    if (NoSpaces(newText) == NoSpaces(a->second.ourText)) return;
+    if (SameValue(a->second.ourText, newText)) return;
     if (!newText.empty()) {
         a->second.hadLocal = true;
         a->second.origText = newText;
@@ -592,7 +628,7 @@ void Engine_OnDiaChanged(InstanceHandle h, const std::wstring& prop, const std::
         if (a->second.binding) Ui_ForgetBinding(h, prop), a->second.binding = false;  // Dia's plain value now
     }
     SelfChange guard;
-    SetAppliedProperty(h, a->second);
+    if (FAILED(SetAppliedProperty(h, a->second))) t_missedChange = true;  // retried at the next fast pass
 }
 
 // ---------------------------------------------------------------- commands (dump etc.)
@@ -680,6 +716,7 @@ static bool RulesUseState() {
 // moment it enters or leaves the top edge, instead of waiting for the next (low-priority) timer tick.
 
 static std::atomic<bool> g_watchHover{false};
+static HANDLE g_watchHoverOn = nullptr;  // set when g_watchHover turns true: HoverWatcher sleeps until then
 static std::atomic<DWORD> g_hoverThread{0};  // UI thread that owns the main window(s)
 static std::atomic<HWND> g_pingWnd{nullptr};
 static const UINT WM_DT_HOVER = WM_APP + 0x3a1;
@@ -757,7 +794,7 @@ static DWORD WINAPI HoverWatcher(LPVOID) {
         if (!g_watchHover || !g_pingWnd) {
             if (last) last = false, PostMessageW(g_pingWnd, WM_DT_HOVER, 0, 0);
             g_topSince = 0, awaySince = 0;
-            Sleep(60);
+            WaitForSingleObject(g_watchHoverOn, INFINITE);
             continue;
         }
         bool now = PointerAtTop(g_hoverThread, last);
@@ -854,7 +891,8 @@ static VOID CALLBACK TimerProc(HWND, UINT, UINT_PTR, DWORD) {
     // depend on where Ui_Tick has just moved things.
     if (reevaluate) EvaluateThread();
     bool stateChanged = Ui_Tick();
-    g_watchHover = !g_disabled && (RulesUseState() || TweakOn(L"hideToolbar"));
+    bool watchHover = !g_disabled && (RulesUseState() || TweakOn(L"hideToolbar"));
+    if (g_watchHover.exchange(watchHover) != watchHover && watchHover) SetEvent(g_watchHoverOn);
     if (reevaluate) EvaluateThread();
     else if (stateChanged && !g_disabled) EvaluateStateNodes(), Ui_StateApplied();
     if (g_dumpPending.exchange(false)) {
@@ -862,7 +900,12 @@ static VOID CALLBACK TimerProc(HWND, UINT, UINT_PTR, DWORD) {
         HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, DT_EVENT_DONE);
         if (ev) SetEvent(ev), CloseHandle(ev);
     }
-    if (!g_disabled && (++tick % 4 == 0 || reevaluate)) Reassert();
+    // Every 0.4 s for what can't be watched; for the rest every 5 s, and when a change slipped by.
+    if (!g_disabled && (++tick % 4 == 0 || reevaluate)) {
+        bool all = reevaluate || t_missedChange || tick % 48 == 0;
+        t_missedChange = false;
+        Reassert(all);
+    }
 }
 
 static void EnsureTimerOnThisThread() {
@@ -880,6 +923,7 @@ static void EnsureTimerOnThisThread() {
         RegisterClassW(&wc);
         g_hoverThread = tid;
         g_pingWnd = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, g_module, nullptr);
+        g_watchHoverOn = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         CloseHandle(CreateThread(nullptr, 0, HoverWatcher, nullptr, 0, nullptr));
     }
     Log("timer installed on ui thread");
@@ -981,11 +1025,17 @@ public:
         if (mt == Add) {
             ++t_treeRevision;
             Node& n = g_nodes[el.Handle];
+            DWORD tid = GetCurrentThreadId();
+            // (An element can be added again without having been removed, possibly under another name.)
+            if (n.name != name || n.thread != tid) {
+                UnindexNode(el.Handle, n);
+                if (!name.empty()) g_byName[tid][name].push_back(el.Handle);
+            }
             n.parent = rel.Parent;
             n.childIndex = rel.ChildIndex;
             n.type = type;
             n.name = name;
-            n.thread = GetCurrentThreadId();
+            n.thread = tid;
             if (rel.Parent) {
                 auto& ch = g_nodes[rel.Parent].children;
                 if (std::find(ch.begin(), ch.end(), el.Handle) == ch.end()) ch.push_back(el.Handle);
@@ -1008,6 +1058,7 @@ public:
                     ch.erase(std::remove(ch.begin(), ch.end(), el.Handle), ch.end());
                 }
                 // keep the node record for children that might be re-parented; drop links
+                UnindexNode(el.Handle, it->second);
                 g_nodes.erase(it);
             }
             g_roots.erase(std::remove(g_roots.begin(), g_roots.end(), el.Handle), g_roots.end());
@@ -1234,6 +1285,13 @@ void Engine_ForEachNode(const std::function<void(const NodeRef&)>& fn) {
     for (auto& [h, n] : g_nodes)
         if (n.thread == tid) list.push_back({h, n.type, n.name});
     for (auto& r : list) fn(r);
+}
+std::vector<InstanceHandle> Engine_FindNodes(const std::wstring& name) {
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
+    auto t = g_byName.find(GetCurrentThreadId());
+    if (t == g_byName.end()) return {};
+    auto e = t->second.find(name);
+    return e == t->second.end() ? std::vector<InstanceHandle>() : e->second;
 }
 InstanceHandle Engine_Parent(InstanceHandle h) {
     std::lock_guard<std::recursive_mutex> lk(g_mx);

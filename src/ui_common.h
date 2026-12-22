@@ -111,24 +111,23 @@ inline std::string N(const std::wstring& w) {
     return s;
 }
 
+inline std::vector<InstanceHandle> FindNodes(const std::wstring& name) { return Engine_FindNodes(name); }
+
 inline InstanceHandle FindNode(const std::wstring& name, const std::wstring& typeSuffix = L"") {
-    InstanceHandle found = 0;
-    Engine_ForEachNode([&](const NodeRef& r) {
-        if (found || r.name != name) return;
-        if (!typeSuffix.empty() && (r.type.size() < typeSuffix.size() ||
-                                    r.type.compare(r.type.size() - typeSuffix.size(), typeSuffix.size(), typeSuffix)))
-            return;
-        found = r.handle;
-    });
-    return found;
+    for (auto h : FindNodes(name))
+        if (typeSuffix.empty() || Engine_Type(h).ends_with(typeSuffix)) return h;
+    return 0;
 }
 
-inline std::vector<InstanceHandle> FindNodes(const std::wstring& name) {
-    std::vector<InstanceHandle> out;
-    Engine_ForEachNode([&](const NodeRef& r) {
-        if (r.name == name) out.push_back(r.handle);
-    });
-    return out;
+// True the first time el is seen: for hooking an element once. Kept as weak references, not addresses, since
+// a new element can get a destroyed one's address (or handle) and would then pass for hooked.
+template <class T>
+inline bool FirstSeen(std::vector<winrt::weak_ref<T>>& seen, const T& el) {
+    for (auto& w : seen)
+        if (w.get() == el) return false;
+    seen.erase(std::remove_if(seen.begin(), seen.end(), [](auto& w) { return !w.get(); }), seen.end());
+    seen.push_back(winrt::make_weak(el));
+    return true;
 }
 
 inline wf::IInspectable Resource(const wchar_t* key) {

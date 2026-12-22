@@ -855,8 +855,8 @@ static void AdoptActiveTab(ArcState& st, bool sidebar = true) {
         address.RequestedTheme(mux::ElementTheme::Dark);
         // Drawn over the pill, Dia's field takes the pill's clicks: open the command bar from it the same
         // way (its ☆ / ⋯ buttons keep their own clicks). Only while it's the pill's field.
-        static thread_local std::set<void*> tapHooked;
-        if (tapHooked.insert(winrt::get_abi(address)).second)
+        static thread_local std::vector<winrt::weak_ref<mux::FrameworkElement>> tapHooked;
+        if (FirstSeen(tapHooked, address))
             address.AddHandler(mux::UIElement::TappedEvent(),
                                winrt::box_value(mux::Input::TappedEventHandler([](wf::IInspectable const& sender,
                                                                                     mux::Input::TappedRoutedEventArgs const& e) {
@@ -1653,10 +1653,10 @@ static bool InBounds(const mux::FrameworkElement& el, mux::Input::PointerRoutedE
 }
 
 static void TrackArcPointer(const mux::FrameworkElement& el) {
-    static thread_local std::set<void*> hooked;
+    static thread_local std::vector<winrt::weak_ref<mux::UIElement>> hooked;
     auto xr = el ? el.XamlRoot() : nullptr;
     auto content = xr ? xr.Content() : nullptr;
-    if (!content || !hooked.insert(winrt::get_abi(content)).second) return;
+    if (!content || !FirstSeen(hooked, content)) return;
     content.AddHandler(
         mux::UIElement::PointerMovedEvent(),
         winrt::box_value(mux::Input::PointerEventHandler([](wf::IInspectable const& sender, mux::Input::PointerRoutedEventArgs const& e) {

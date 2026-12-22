@@ -7,7 +7,7 @@
 // Dia stretches across the page under the old toolbar spot. In Arc mode it becomes Arc's command bar:
 // anchored over the sidebar pill and capped in width. Re-applied the moment Dia positions it.
 static const double kCommandBarWidth = 600;
-static thread_local std::set<InstanceHandle> t_popoverHooked;
+static thread_local std::vector<winrt::weak_ref<mux::FrameworkElement>> t_popoverHooked;
 
 static mux::FrameworkElement ArcPill(const mux::XamlRoot& root) {
     for (auto& [h, st] : t_arc) {
@@ -359,9 +359,8 @@ void HookCommandBarPopovers(bool place) {
     for (auto h : FindNodes(L"PopoverLayoutRoot")) {
         auto layout = Obj<mux::FrameworkElement>(h);
         if (!layout) continue;
-        bool fresh = !t_popoverHooked.count(h);
+        bool fresh = FirstSeen(t_popoverHooked, layout);
         if (fresh) {
-            t_popoverHooked.insert(h);
             auto weak = winrt::make_weak(layout);
             auto again = [weak](auto&&...) {
                 try {
@@ -547,7 +546,7 @@ static std::atomic<bool> g_newTabUserArrowed{false};
 static std::atomic<bool> g_newTabLayoutVisible{false};
 static std::atomic<double> g_newTabTriggeredAt{-1e9};
 static thread_local winrt::weak_ref<mux::FrameworkElement> t_newTabLayout;
-static thread_local std::set<void*> t_hookedCommandBars;
+static thread_local std::vector<winrt::weak_ref<mux::FrameworkElement>> t_hookedCommandBars;
 
 bool InNewTabMode() {
     if (!FloatingNewTabOn()) return false;
@@ -919,7 +918,7 @@ static void HandleFloatingNewTabSubmit() {
 static void HookFloatingCommandBar(const mux::FrameworkElement& layout, const mux::FrameworkElement& bar) {
     if (!bar) return;
 
-    if (t_hookedCommandBars.insert(winrt::get_abi(bar)).second) {
+    if (FirstSeen(t_hookedCommandBars, bar)) {
         auto weakBar = winrt::make_weak(bar);
         bar.AddHandler(
             mux::UIElement::PointerPressedEvent(),
@@ -1400,7 +1399,7 @@ static thread_local winrt::weak_ref<muxc::Button> t_newTabPress;
 // registered as caption areas instead (ToolbarDragRects), so there Windows itself moves the window, as on
 // a title bar: smooth, with snapping. Presses on tabs, buttons, boxes (anything with a press of its own)
 // go through.
-static thread_local std::set<void*> t_noDragSidebars;
+static thread_local std::vector<winrt::weak_ref<mux::UIElement>> t_noDragSidebars;
 
 // 0: not empty space (a tab, button, box...), 1: empty sidebar space, 2: empty space in the header row.
 // (The header's gaps have no background: a press there lands on the space pages' own grid, so the row
@@ -1425,7 +1424,7 @@ static void UpdateSidebarNoDrag() {
     if (!ArcSidebarOn() && !ArcWindowsOn()) return;  // (checked again on each press: off gives Dia its drag back)
     for (auto h : FindNodes(L"SpacesScrollViewer")) {
         auto sv = Obj<mux::UIElement>(h);
-        if (!sv || !t_noDragSidebars.insert(winrt::get_abi(sv)).second) continue;
+        if (!sv || !FirstSeen(t_noDragSidebars, sv)) continue;
         sv.AddHandler(
             mux::UIElement::PointerPressedEvent(),
             winrt::box_value(mux::Input::PointerEventHandler([](wf::IInspectable const& s, mux::Input::PointerRoutedEventArgs const& e) {
@@ -1604,10 +1603,10 @@ static void NoteCloseAsked() { g_closeAskedAt = NowMs(); }
 // Notes a middle click on an ordinary tab (on the press, as Dia may not wait for the release) or a click on a
 // button in it (its x). Whether it closes shows in what happens next.
 static void HookTabCloses(const mux::XamlRoot& root) {
-    static thread_local std::set<void*> hooked;
+    static thread_local std::vector<winrt::weak_ref<mux::FrameworkElement>> hooked;
     for (auto h : FindNodes(L"SpacePagingRoot")) {
         auto el = Obj<mux::FrameworkElement>(h);
-        if (!el || el.XamlRoot() != root || !hooked.insert(winrt::get_abi(el)).second) continue;
+        if (!el || el.XamlRoot() != root || !FirstSeen(hooked, el)) continue;
         auto note = [](wf::IInspectable const& s, mux::Input::PointerRoutedEventArgs const& e) {
             try {
                 using Kind = winrt::Microsoft::UI::Input::PointerUpdateKind;

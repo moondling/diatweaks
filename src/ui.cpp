@@ -462,7 +462,8 @@ void Ui_StateApplied() {
 // drawn, so the engine can put the tweak's value straight back. Without this, Dia's value shows until
 // the next re-assert (a visible flash, e.g. the page inset while the sidebar opens or closes).
 
-static thread_local std::set<std::pair<InstanceHandle, std::wstring>> t_watched;
+// With the element itself: a new element can get a destroyed one's handle, and isn't watched yet then.
+static thread_local std::map<std::pair<InstanceHandle, std::wstring>, winrt::weak_ref<mux::DependencyObject>> t_watched;
 
 static std::wstring Num(double v) {
     wchar_t b[32];
@@ -510,14 +511,18 @@ static std::wstring ValueText(const wf::IInspectable& v) {
     return {};
 }
 
-void Ui_WatchProperty(InstanceHandle h, const std::wstring& prop) {
-    if (t_watched.count({h, prop})) return;
+bool Ui_WatchProperty(InstanceHandle h, const std::wstring& prop) {
     try {
         auto o = Obj<mux::DependencyObject>(h);
-        if (!o) return;
+        if (!o) return false;
+        if (auto it = t_watched.find({h, prop}); it != t_watched.end() && it->second.get() == o) return true;
         auto dp = PropFor(o, prop);
-        if (!dp) return;
-        t_watched.insert({h, prop});
+        if (!dp) return false;
+        static thread_local size_t pruneAt = 256;
+        if (t_watched.size() >= pruneAt) {
+            std::erase_if(t_watched, [](auto& e) { return !e.second.get(); });
+            pruneAt = (std::max)(size_t(256), t_watched.size() * 2);
+        }
         o.RegisterPropertyChangedCallback(dp, [h, prop](mux::DependencyObject const& sender,
                                                         mux::DependencyProperty const& p) {
             try {
@@ -525,7 +530,10 @@ void Ui_WatchProperty(InstanceHandle h, const std::wstring& prop) {
             } catch (...) {
             }
         });
+        t_watched.insert_or_assign({h, prop}, winrt::make_weak(o));
+        return true;
     } catch (...) {
+        return false;
     }
 }
 
