@@ -616,6 +616,7 @@ bool Ui_Tick() {
         if (disabled || tick % 2 == 0) changed = UpdateStates();
         UpdateAddressWheelHook();
         UpdateFloatingNewTabHook();
+        KeepMenusOpen();
         stage = "arc";
         UpdateAddressBars();
         stage = "startPages";

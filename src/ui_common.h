@@ -366,6 +366,8 @@ struct CaptionState {
 
 // ---- provided by ui.cpp
 bool ShownOnScreen(mux::FrameworkElement fe);
+bool CommandBarShowing();   // (ui_newtab.cpp)
+void KeepMenusOpen();       // (ui_window.cpp)
 bool TitleBarMoveWanted(bool split);
 bool IsMainPaneToolbar(const mux::DependencyObject& d);
 

@@ -1160,3 +1160,47 @@ void UpdateCaptionButtons(const std::function<bool(const mux::FrameworkElement&)
         if (hide != c.hidden) SetCaptionHidden(c, hide, !always, barH);
     }
 }
+
+// ---------------------------------------------------------------- menus closed by a page that's loading
+// Dia makes a page's window on its own, still empty (0x0) and on top level, and only then puts it in the main
+// window. In between it's activated for some 20 ms, and whatever was open (a menu, the floating bar) closes: seen
+// mostly after a start, as tabs load. While something is open, such a window isn't activated.
+static bool SomethingOpen(HWND page) {
+    if (CommandBarShowing()) return true;
+    for (auto h : FindNodes(L"ContentGroup"))
+        if (auto fe = Obj<mux::FrameworkElement>(h); fe && fe.XamlRoot())
+            if (muxm::VisualTreeHelper::GetOpenPopupsForXamlRoot(fe.XamlRoot()).Size()) return true;
+    GUITHREADINFO info{sizeof info};
+    if (GetGUIThreadInfo(GetCurrentThreadId(), &info) && (info.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE))) return true;
+    // A page's context menu: a window of Chromium's that belongs to another.
+    struct Find { HWND page; bool found; } find{page, false};
+    EnumThreadWindows(GetCurrentThreadId(), [](HWND w, LPARAM p) -> BOOL {
+        auto& f = *reinterpret_cast<Find*>(p);
+        wchar_t cls[32];
+        RECT r;
+        if (w == f.page || !IsWindowVisible(w) || !GetWindow(w, GW_OWNER) || !GetWindowRect(w, &r) || r.right <= r.left) return TRUE;
+        if (GetClassNameW(w, cls, ARRAYSIZE(cls)) && !wcsncmp(cls, L"Chrome_WidgetWin_", 17)) f.found = true;
+        return !f.found;
+    }, reinterpret_cast<LPARAM>(&find));
+    return find.found;
+}
+
+static LRESULT CALLBACK ActivateProc(int code, WPARAM wp, LPARAM lp) {
+    if (code == HCBT_ACTIVATE && !Engine_Disabled()) {
+        HWND w = reinterpret_cast<HWND>(wp);
+        wchar_t cls[32];
+        RECT r{};
+        if (GetClassNameW(w, cls, ARRAYSIZE(cls)) && !wcscmp(cls, L"Chrome_WidgetWin_1") && !GetWindow(w, GW_OWNER) &&
+            GetAncestor(w, GA_PARENT) == GetDesktopWindow() && GetWindowRect(w, &r) && r.right == r.left && r.bottom == r.top) {
+            bool open = false;
+            try { open = SomethingOpen(w); } catch (...) {}
+            if (open) return Log("page window: not activated, something is open"), 1;
+        }
+    }
+    return CallNextHookEx(nullptr, code, wp, lp);
+}
+
+void KeepMenusOpen() {
+    static thread_local HHOOK hook = SetWindowsHookExW(WH_CBT, ActivateProc, nullptr, GetCurrentThreadId());
+    (void)hook;
+}
