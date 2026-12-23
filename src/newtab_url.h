@@ -4,10 +4,14 @@
 
 #include <guiddef.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cwctype>
 #include <functional>
+#include <map>
 #include <string>
+#include <vector>
 
 namespace newtab {
 
@@ -251,6 +255,229 @@ inline std::wstring ResolveCommandBarInput(const std::wstring& rawInput, const s
     if (!validTld) return FormatSearchUrl(searchTemplate, s);
 
     return L"https://" + s;
+}
+
+// ---- Site search (Floating New Tab): type a site's name or shortcut, press Tab, and search there
+
+struct Site {
+    std::wstring name;               // as shown: "YouTube"
+    std::vector<std::wstring> keys;  // what to type for it, in lower case
+    std::wstring url;                // search template, with {searchTerms}
+    bool ask = false;                // "Ask ChatGPT" rather than "Search YouTube"
+};
+
+// The sites known without a shortcut of yours. Yours (Dia's Settings) come first.
+inline const std::vector<Site>& BuiltinSites() {
+    static const std::vector<Site> sites = {
+        {L"ChatGPT", {L"chatgpt", L"gpt"}, L"https://chatgpt.com/?q={searchTerms}", true},
+        {L"Claude", {L"claude"}, L"https://claude.ai/new?q={searchTerms}", true},
+        {L"Perplexity", {L"perplexity"}, L"https://www.perplexity.ai/search?q={searchTerms}", true},
+        {L"YouTube", {L"youtube", L"yt"}, L"https://www.youtube.com/results?search_query={searchTerms}"},
+        {L"Google", {L"google"}, L"https://www.google.com/search?q={searchTerms}"},
+        {L"Google Maps", {L"maps", L"google maps"}, L"https://www.google.com/maps/search/{searchTerms}"},
+        {L"Wikipedia", {L"wikipedia", L"wiki"}, L"https://en.wikipedia.org/w/index.php?search={searchTerms}"},
+        {L"Reddit", {L"reddit"}, L"https://www.reddit.com/search/?q={searchTerms}"},
+        {L"GitHub", {L"github"}, L"https://github.com/search?q={searchTerms}"},
+    };
+    return sites;
+}
+
+inline bool IsWebTemplate(const std::wstring& url) {
+    return (StartsWithI(url, L"https://") || StartsWithI(url, L"http://") || StartsWithI(url, L"{google:baseURL}")) &&
+           (url.find(L"{searchTerms}") != std::wstring::npos || url.find(L"%s") != std::wstring::npos);
+}
+
+// "https://chatgpt.com/?q={searchTerms}" -> "https://chatgpt.com/"
+inline std::wstring SiteHome(const std::wstring& url) {
+    if (StartsWithI(url, L"{google:baseURL}")) return L"https://www.google.com/";
+    size_t scheme = url.find(L"://");
+    if (scheme == std::wstring::npos) return L"";
+    return url.substr(0, url.find_first_of(L"/?#", scheme + 3)) + L"/";
+}
+
+// One of your shortcuts, as Dia stores it.
+inline Site ShortcutSite(const std::wstring& name, const std::wstring& keyword, const std::wstring& url) {
+    Site s{name.empty() ? keyword : name, {LowerAscii(keyword)}, url};
+    std::wstring home = SiteHome(url);
+    for (auto const& b : BuiltinSites())
+        if (b.ask && SiteHome(b.url) == home) s.ask = true;
+    return s;
+}
+
+// The site Tab would search for what's typed: its whole name or shortcut, or the start of one (from three
+// letters: "you" is YouTube). Null when nothing fits.
+inline const Site* MatchSite(const std::wstring& typed, const std::vector<Site>& shortcuts) {
+    std::wstring t = LowerAscii(Trim(typed));
+    if (t.empty()) return nullptr;
+    const std::vector<Site>* lists[] = {&shortcuts, &BuiltinSites()};
+    for (bool whole : {true, false}) {
+        if (!whole && t.size() < 3) break;
+        for (auto* list : lists)
+            for (auto const& s : *list) {
+                auto fits = [&](const std::wstring& k) { return whole ? k == t : k.compare(0, t.size(), t) == 0; };
+                if (fits(LowerAscii(s.name))) return &s;
+                for (auto const& k : s.keys)
+                    if (fits(k)) return &s;
+            }
+    }
+    return nullptr;
+}
+
+// "yt cats", with yt a shortcut of yours: Dia searches YouTube for "cats" (its button then says YouTube).
+// Only your own shortcuts: "claude monet" typed without Tab stays an ordinary search.
+inline const Site* TypedShortcut(const std::wstring& typed, const std::vector<Site>& shortcuts, std::wstring& query) {
+    std::wstring t = Trim(typed);
+    size_t space = 0;
+    while (space < t.size() && !std::iswspace(t[space])) space++;
+    if (space == t.size()) return nullptr;
+    std::wstring key = LowerAscii(t.substr(0, space));
+    for (auto const& s : shortcuts)
+        for (auto const& k : s.keys)
+            if (k == key) {
+                query = Trim(t.substr(space));
+                return &s;
+            }
+    return nullptr;
+}
+
+// ---- Top and recent sites (Floating New Tab, while nothing is typed)
+
+struct Visited {
+    std::wstring url, title;
+    int visits = 0, typed = 0;
+    double daysAgo = 0;  // the last visit
+};
+
+// "https://www.youtube.com/watch?v=1" -> host "youtube.com", path "/watch?v=1"
+inline void SplitUrl(const std::wstring& url, std::wstring& host, std::wstring& path) {
+    size_t from = url.find(L"://");
+    from = from == std::wstring::npos ? 0 : from + 3;
+    size_t end = url.find_first_of(L"/?#", from);
+    host = LowerAscii(url.substr(from, end == std::wstring::npos ? end : end - from));
+    path = end == std::wstring::npos ? L"/" : url.substr(end);
+    if (host.compare(0, 4, L"www.") == 0) host.erase(0, 4);
+}
+
+// Pages that aren't places to go back to: search results, sign-ins, redirects.
+inline bool PassingPage(const std::wstring& host, const std::wstring& path) {
+    std::wstring p = LowerAscii(path.substr(0, path.find_first_of(L"?#")));
+    auto has = [](const std::wstring& s, const wchar_t* what) { return s.find(what) != std::wstring::npos; };
+    if (host.empty() || host.find(L"accounts.") == 0 || host.find(L"login.") == 0 || host.find(L"auth.") == 0) return true;
+    if (has(p, L"/login") || has(p, L"/signin") || has(p, L"/oauth") || has(p, L"/logout") || has(p, L"/callback")) return true;
+    bool engine = host.find(L"google.") == 0 || host == L"bing.com" || host == L"duckduckgo.com" || host == L"search.brave.com" ||
+                  host == L"ecosia.org";
+    return engine && (p == L"/search" || p == L"/url" || (path.find(L"?q=") != std::wstring::npos));
+}
+
+// The sites visited most (lately counting for more), then the latest pages from elsewhere. A site is shown by
+// its front page when that was visited, else by its page visited most.
+inline std::vector<Visited> PickSites(const std::vector<Visited>& history, size_t top, size_t recent,
+                                      const std::vector<std::wstring>& hidden = {}) {
+    struct Host {
+        double score = 0, best = -1;
+        const Visited* page = nullptr;
+        bool front = false;
+    };
+    std::map<std::wstring, Host> hosts;
+    std::vector<std::pair<const Visited*, std::wstring>> pages;  // with their host
+    for (auto const& v : history) {
+        std::wstring host, path;
+        SplitUrl(v.url, host, path);
+        if (PassingPage(host, path) || std::find(hidden.begin(), hidden.end(), host) != hidden.end()) continue;
+        pages.push_back({&v, host});
+        double score = ((std::min)(v.visits, 50) + 2.0 * (std::min)(v.typed, 20)) * std::pow(0.5, v.daysAgo / 14);
+        auto& h = hosts[host];
+        h.score += score;
+        bool front = path == L"/";
+        if ((front && !h.front) || (front == h.front && score > h.best)) h.page = &v, h.best = score, h.front = front;
+    }
+    std::vector<std::pair<std::wstring, Host>> ranked(hosts.begin(), hosts.end());
+    std::stable_sort(ranked.begin(), ranked.end(), [](auto& a, auto& b) { return a.second.score > b.second.score; });
+    std::vector<Visited> out;
+    std::vector<std::wstring> used;
+    for (size_t i = 0; i < ranked.size() && i < top; i++) {
+        out.push_back(*ranked[i].second.page);
+        used.push_back(ranked[i].first);
+    }
+    std::stable_sort(pages.begin(), pages.end(), [](auto& a, auto& b) { return a.first->daysAgo < b.first->daysAgo; });
+    size_t want = out.size() + recent;
+    for (auto const& [page, host] : pages) {
+        if (out.size() >= want) break;
+        if (std::find(used.begin(), used.end(), host) != used.end()) continue;
+        out.push_back(*page);
+        used.push_back(host);
+    }
+    for (auto& v : out)
+        if (Trim(v.title).empty()) {
+            std::wstring path;
+            SplitUrl(v.url, v.title, path);
+        }
+    return out;
+}
+
+// A title as compared: lower case, without the unread count some sites put in front ("(3) Inbox").
+inline std::wstring PlainTitle(const std::wstring& title) {
+    std::wstring t = Trim(title);
+    if (t.size() > 3 && t[0] == L'(')
+        if (size_t close = t.find(L") "); close != std::wstring::npos && close < 8) t = t.substr(close + 2);
+    for (auto& c : t) c = (wchar_t)std::towlower(c);
+    return t;
+}
+
+// The title an open tab of this page would have, or empty when another site has pages with the same one (Dia's
+// tab list tells tabs only by title).
+inline std::wstring TellingTitle(const Visited& page, const std::vector<Visited>& history) {
+    std::wstring title = PlainTitle(page.title), host, path;
+    SplitUrl(page.url, host, path);
+    if (title.empty() || title == host) return L"";
+    for (auto const& v : history) {
+        if (PlainTitle(v.title) != title) continue;
+        std::wstring other;
+        SplitUrl(v.url, other, path);
+        if (other != host) return L"";
+    }
+    return title;
+}
+
+// How different two drawn icons are (premultiplied BGRA of the same size): 0 the same, 255 nothing alike or
+// nothing to go by, as one is still (nearly) blank.
+inline double IconDifference(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+    if (a.empty() || a.size() != b.size() || a.size() % 4) return 255;
+    double diff = 0, inkA = 0, inkB = 0;
+    for (size_t i = 0; i < a.size(); i++) {
+        diff += a[i] > b[i] ? a[i] - b[i] : b[i] - a[i];
+        if (i % 4 == 3) inkA += a[i], inkB += b[i];
+    }
+    double full = 255.0 * (a.size() / 4);
+    if (inkA < full * 0.05 || inkB < full * 0.05) return 255;
+    return diff / a.size();
+}
+
+// Pairs icons that are the same: for each row the tile it goes with, or -1. diff[row][tile] as above. A tile goes
+// to one row, the closest.
+inline std::vector<int> PairIcons(const std::vector<std::vector<double>>& diff, double most) {
+    std::vector<int> out(diff.size(), -1);
+    std::vector<size_t> taken;
+    for (;;) {
+        double best = most;
+        int row = -1, tile = -1;
+        for (size_t r = 0; r < diff.size(); r++)
+            for (size_t t = 0; out[r] < 0 && t < diff[r].size(); t++)
+                if (diff[r][t] <= best && std::find(taken.begin(), taken.end(), t) == taken.end())
+                    if (row < 0 || diff[r][t] < best) best = diff[r][t], row = (int)r, tile = (int)t;
+        if (row < 0) return out;
+        out[row] = tile;
+        taken.push_back((size_t)tile);
+    }
+}
+
+// The address as shown beside a title: no scheme, "www.", query or closing slash.
+inline std::wstring ShownAddress(const std::wstring& url) {
+    std::wstring host, path;
+    SplitUrl(url, host, path);
+    path = path.substr(0, path.find_first_of(L"?#"));
+    while (!path.empty() && path.back() == L'/') path.pop_back();
+    return host + path;
 }
 
 // ---- Windows App SDK AppInstance redirection (what a second `Dia.exe <url>` does to hand its URL over)

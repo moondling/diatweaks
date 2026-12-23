@@ -49,6 +49,91 @@ int main() {
     assert(ResolveCommandBarInput(L"dia browser", L"https://kagi.com/search?q=%s") ==
            L"https://kagi.com/search?q=dia%20browser");
 
+    // Site search: your shortcuts first, then the built-in sites; whole words, then starts from three letters.
+    {
+        std::vector<Site> mine = {ShortcutSite(L"Youtube", L"YT", L"https://www.youtube.com/results?search_query={searchTerms}"),
+                                  ShortcutSite(L"My GPT", L"g", L"https://chatgpt.com/?q={searchTerms}&m=1")};
+        assert(!mine[0].ask && mine[1].ask);
+        assert(MatchSite(L"yt", mine) == &mine[0]);
+        assert(MatchSite(L" YouTube ", mine) == &mine[0]);
+        assert(MatchSite(L"you", mine) == &mine[0]);
+        assert(MatchSite(L"g", mine) == &mine[1]);
+        assert(MatchSite(L"gpt", mine)->name == L"ChatGPT");
+        assert(MatchSite(L"yt", {})->name == L"YouTube");
+        assert(MatchSite(L"google", mine)->name == L"Google");
+        assert(MatchSite(L"google m", mine)->name == L"Google Maps");
+        assert(!MatchSite(L"yo", mine) && !MatchSite(L"", mine) && !MatchSite(L"youtube.com", mine) && !MatchSite(L"yt cats", mine));
+
+        std::wstring q;
+        assert(TypedShortcut(L"yt cats", mine, q) == &mine[0] && q == L"cats");
+        assert(FormatSearchUrl(mine[0].url, q) == L"https://www.youtube.com/results?search_query=cats");
+        assert(TypedShortcut(L"Yt  two words ", mine, q) == &mine[0] && q == L"two words");
+        assert(!TypedShortcut(L"yt", mine, q) && !TypedShortcut(L"yt ", mine, q) && !TypedShortcut(L"claude monet", mine, q));
+
+        // In a site's search an address is still searched for; a picked suggestion with an address opens it.
+        assert(FormatSearchUrl(L"https://chatgpt.com/?q={searchTerms}", L"what is youtube.com?") ==
+               L"https://chatgpt.com/?q=what%20is%20youtube.com%3F");
+        assert(SiteHome(L"https://chatgpt.com/?q={searchTerms}") == L"https://chatgpt.com/");
+        assert(SiteHome(L"https://a.b?q=%s") == L"https://a.b/");
+        for (auto const& s : BuiltinSites()) assert(IsWebTemplate(s.url));
+        assert(!IsWebTemplate(L"chrome://history/?q={searchTerms}") && !IsWebTemplate(L"https://a.b/"));
+    }
+
+    // Top and recent sites, from a made-up history.
+    {
+        std::vector<Visited> h = {
+            {L"https://www.google.com/search?q=cats", L"cats - Google Search", 90, 0, 0},
+            {L"https://accounts.google.com/v3/signin", L"Sign in", 80, 0, 0},
+            {L"https://news.example/story/1", L"Story one", 1, 0, 0.1},
+            {L"https://news.example/story/2", L"Story two", 1, 0, 0.2},
+            {L"https://www.video.example/watch?v=1", L"A video", 30, 0, 1},
+            {L"https://www.video.example/", L"Video", 5, 0, 1},
+            {L"https://mail.example/inbox", L"Inbox", 40, 5, 0.5},
+            {L"https://old.example/", L"Old", 50, 20, 400},
+            {L"https://plain.example/a/", L" ", 1, 0, 0.3},
+        };
+        auto s = PickSites(h, 2, 2);
+        assert(s.size() == 4);
+        assert(s[0].title == L"Inbox");                         // most, lately
+        assert(s[1].url == L"https://www.video.example/");      // the front page stands for the site
+        assert(s[2].title == L"Story one");                     // latest from elsewhere, one per site
+        assert(s[3].title == L"plain.example");                 // no title: its host
+        assert(PickSites({}, 3, 2).empty());
+        {  // pinned icons
+            std::vector<uint8_t> red, blue, none(64, 0);
+            for (int i = 0; i < 16; i++) red.insert(red.end(), {0, 0, 255, 255}), blue.insert(blue.end(), {255, 0, 0, 255});
+            auto nearly = red;
+            for (int i = 0; i < 64; i += 4) nearly[i] = 20;
+            assert(IconDifference(red, red) == 0);
+            assert(IconDifference(red, nearly) == 5);
+            assert(IconDifference(red, blue) > 100);
+            assert(IconDifference(none, none) == 255);  // nothing drawn yet
+            assert(IconDifference(red, std::vector<uint8_t>(32, 255)) == 255);
+            assert((PairIcons({{9, 200}, {2, 200}, {}}, 16) == std::vector<int>{-1, 0, -1}));
+            assert((PairIcons({{3, 9}, {2, 200}}, 16) == std::vector<int>{1, 0}));
+            assert((PairIcons({{16.5}}, 16) == std::vector<int>{-1}));
+            assert(PairIcons({}, 16).empty());
+        }
+        assert(PickSites(h, 3, 0).size() == 3);
+        {  // a site hidden with its x: the next one takes its place
+            auto left = PickSites(h, 1, 0, {L"video.example"}), all = PickSites(h, 1, 0);
+            std::wstring first, path;
+            SplitUrl(all[0].url, first, path);
+            auto next = PickSites(h, 1, 0, {first});
+            assert(left.size() == 1 && left[0].url == all[0].url);
+            assert(next.size() == 1 && next[0].url == L"https://www.video.example/");
+        }
+        assert(PlainTitle(L" (12) Inbox ") == L"inbox" && PlainTitle(L"(a long remark) Hi") == L"(a long remark) hi");
+        assert(TellingTitle(h[6], h) == L"inbox");
+        assert(TellingTitle(h[8], h).empty());
+        auto twice = h;
+        twice.push_back({L"https://other.example/", L"(2) Inbox", 1, 0, 9});
+        assert(TellingTitle(h[6], twice).empty());               // another site's page has it too
+        assert(ShownAddress(L"https://www.video.example/") == L"video.example");
+        assert(ShownAddress(L"https://a.example/b/c/?d=1#e") == L"a.example/b/c");
+        assert(ShownAddress(L"http://localhost:5173?x") == L"localhost:5173");
+    }
+
     // UTF-8 percent encoding (non-ASCII characters).
     assert(PercentEncodeQuery(L"caf\u00E9") == L"caf%C3%A9");
 

@@ -90,3 +90,5 @@ bool Ui_PeekFixedSize(HWND w);
 // ---- provided by media.cpp (Media Controls: a card for tabs playing in the background)
 // Runs every timer tick on each UI thread.
 void Media_Tick();
+// Goes to a tab by tapping its row in the sidebar (its FrameworkElement). False when it is scrolled out of view.
+bool Media_TapTab(void* row);

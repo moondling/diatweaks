@@ -267,6 +267,7 @@ static void OnCommandBarPopoverVisibility(const mux::FrameworkElement& layout);
 static void HookFloatingCommandBar(const mux::FrameworkElement& layout, const mux::FrameworkElement& bar);
 
 static void DressFloatingBar(const mux::FrameworkElement& bar, bool on);
+static void HookPageBar(const mux::FrameworkElement& layout, const mux::FrameworkElement& bar);
 static void PlaceCommandBar(const mux::FrameworkElement& layout) {
     ThemePopover(layout);
     OnCommandBarPopoverVisibility(layout);
@@ -347,6 +348,7 @@ static void PlaceCommandBar(const mux::FrameworkElement& layout) {
     if (layout.MaxWidth() != width) layout.MaxWidth(width);
     layout.HorizontalAlignment(mux::HorizontalAlignment::Left);
     DressFloatingBar(bar, floating);
+    HookPageBar(layout, bar);
 }
 
 // place: also place every popover now (else only newly found ones are hooked and placed; after that they're
@@ -560,7 +562,33 @@ bool InNewTabMode() {
     return true;
 }
 
+static void EndSiteSearch();
+static void HideTopSites();
+
+// The same bar opened with Ctrl+L, for the page you're on (Arc URL bar). It's Dia's to run, but it gets the top
+// sites and Tab too; what's picked there opens in the same tab.
+struct PageBar {
+    winrt::weak_ref<mux::FrameworkElement> layout, bar;
+    double openedAt = 0;
+    std::wstring address;  // what it opened with
+    bool changed = false;  // something else was typed since
+    bool done = false;     // something was picked: on its way out
+};
+static thread_local PageBar t_page;
+static thread_local winrt::weak_ref<mux::FrameworkElement> t_newTabServed;  // the bar open (or closing) as the new tab's
+static std::atomic<bool> g_pageBar{false};
+static bool BarOpen() { return InNewTabMode() || (g_pageBar.load() && FloatingNewTabOn()); }
+
+static void ResetPageBar() {
+    if (!g_pageBar.exchange(false)) return;
+    EndSiteSearch();
+    HideTopSites();
+    t_page = {};
+}
+
 static void ResetNewTabMode() {
+    EndSiteSearch();
+    HideTopSites();
     g_newTabMode = false;
     g_newTabClearOnOpen = false;
     g_newTabUserArrowed = false;
@@ -617,6 +645,32 @@ static std::vector<std::wstring> DiaUserDataRoots() {
     return roots;
 }
 
+static bool ReadJsonFile(const std::wstring& path, winrt::Windows::Data::Json::JsonObject& out) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    return winrt::Windows::Data::Json::JsonObject::TryParse(winrt::to_hstring(text), out);
+}
+
+static winrt::Windows::Data::Json::JsonObject JsonChild(const winrt::Windows::Data::Json::JsonObject& o, const wchar_t* key) {
+    if (!o) return nullptr;
+    auto v = o.TryLookup(key);
+    return v && v.ValueType() == winrt::Windows::Data::Json::JsonValueType::Object ? v.GetObject() : nullptr;
+}
+
+// The folder of the profile last used.
+static std::wstring DiaProfileDir(const std::wstring& root) {
+    namespace json = winrt::Windows::Data::Json;
+    std::wstring profile = L"Default";
+    json::JsonObject state{nullptr};
+    if (ReadJsonFile(root + L"\\Local State", state))
+        if (auto p = JsonChild(state, L"profile"))
+            if (auto last = p.TryLookup(L"last_used");
+                last && last.ValueType() == json::JsonValueType::String && !last.GetString().empty())
+                profile = last.GetString();
+    return root + L"\\" + profile;
+}
+
 // Reads Dia's configured default search engine URL template from Preferences JSON (cached for 60s).
 // Safe to call from a background worker thread (no UI-thread disk I/O).
 static std::wstring DiaDefaultSearchTemplate() {
@@ -631,29 +685,11 @@ static std::wstring DiaDefaultSearchTemplate() {
     std::wstring found;
     try {
         namespace json = winrt::Windows::Data::Json;
-        auto readJson = [](const std::wstring& path, json::JsonObject& out) -> bool {
-            std::ifstream in(path, std::ios::binary);
-            if (!in) return false;
-            std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-            return json::JsonObject::TryParse(winrt::to_hstring(text), out);
-        };
-        auto childObj = [](const json::JsonObject& o, const wchar_t* key) -> json::JsonObject {
-            if (!o) return nullptr;
-            auto v = o.TryLookup(key);
-            return v && v.ValueType() == json::JsonValueType::Object ? v.GetObject() : nullptr;
-        };
         for (const auto& root : DiaUserDataRoots()) {
-            std::wstring profile = L"Default";
-            json::JsonObject state{nullptr};
-            if (readJson(root + L"\\Local State", state))
-                if (auto p = childObj(state, L"profile"))
-                    if (auto last = p.TryLookup(L"last_used"); last && last.ValueType() == json::JsonValueType::String &&
-                                                              !last.GetString().empty())
-                        profile = last.GetString();
             json::JsonObject prefs{nullptr};
-            if (!readJson(root + L"\\" + profile + L"\\Preferences", prefs)) continue;
-            if (auto dsp = childObj(prefs, L"default_search_provider_data"))
-                if (auto tpl = childObj(dsp, L"template_url_data"))
+            if (!ReadJsonFile(DiaProfileDir(root) + L"\\Preferences", prefs)) continue;
+            if (auto dsp = JsonChild(prefs, L"default_search_provider_data"))
+                if (auto tpl = JsonChild(dsp, L"template_url_data"))
                     if (auto u = tpl.TryLookup(L"url"); u && u.ValueType() == json::JsonValueType::String)
                         found = std::wstring(u.GetString());
             if (!found.empty()) break;
@@ -664,6 +700,208 @@ static std::wstring DiaDefaultSearchTemplate() {
     cached = found;
     cachedAt = now;
     return cached;
+}
+
+// Your site shortcuts (Dia's Settings: "yt" for YouTube), from the profile's Web Data: only that table is
+// read.
+static std::mutex g_shortcutsMx;
+static std::vector<newtab::Site> g_shortcuts;
+static double g_shortcutsAt = -1e9;
+
+static std::vector<newtab::Site> DiaShortcuts() {
+    std::lock_guard<std::mutex> lk(g_shortcutsMx);
+    return g_shortcuts;
+}
+
+// One of Dia's profile databases, read with the SQLite that comes with Windows: read-only and without locking,
+// as Dia keeps them open. (A write by Dia midway can make a read fail: callers keep what they had.)
+class DiaDb {
+    using Open = int(const char*, void**, int, const char*);
+    using Prepare = int(void*, const char*, int, void**, const char**);
+    using Step = int(void*);
+    using Column = const void*(void*, int);
+    using Int = int(void*, int);
+    using Int64 = int64_t(void*, int);
+    using Bind = int(void*, int, const char*, int, void*);
+    Open* open_; Prepare* prepare_; Step *step_, *finalize_, *close_; Column *text_, *blob_; Int* bytes_; Int64* int_; Bind* bind_;
+    void *db_ = nullptr, *st_ = nullptr;
+
+public:
+    explicit DiaDb(const std::wstring& file) {
+        static HMODULE lib = LoadLibraryExW(L"winsqlite3.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!lib || GetFileAttributesW(file.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+        bool all = true;
+        auto get = [&](auto*& fn, const char* name) {
+            fn = (std::remove_reference_t<decltype(fn)>)GetProcAddress(lib, name);
+            all = all && fn;
+        };
+        get(open_, "sqlite3_open_v2"), get(prepare_, "sqlite3_prepare_v2"), get(step_, "sqlite3_step");
+        get(finalize_, "sqlite3_finalize"), get(close_, "sqlite3_close"), get(text_, "sqlite3_column_text");
+        get(blob_, "sqlite3_column_blob"), get(bytes_, "sqlite3_column_bytes"), get(int_, "sqlite3_column_int64");
+        get(bind_, "sqlite3_bind_text");
+        if (!all) return;
+        std::string uri = "file:///";
+        for (char c : winrt::to_string(file)) {
+            if (c == '\\') uri += '/';
+            else if (c == '%') uri += "%25";
+            else if (c == '#') uri += "%23";
+            else if (c == '?') uri += "%3f";
+            else uri += c;
+        }
+        uri += "?mode=ro&immutable=1";
+        void* db = nullptr;
+        if (open_(uri.c_str(), &db, 0x01 | 0x40, nullptr) == 0) db_ = db;  // SQLITE_OPEN_READONLY | SQLITE_OPEN_URI
+        else if (db) close_(db);
+    }
+    ~DiaDb() {
+        if (st_) finalize_(st_);
+        if (db_) close_(db_);
+    }
+    DiaDb(const DiaDb&) = delete;
+    DiaDb& operator=(const DiaDb&) = delete;
+
+    // Calls row for every row found. False when it couldn't be read to the end.
+    template <class F>
+    bool Each(const char* sql, const std::string& arg, F&& row) {
+        if (!db_) return false;
+        if (st_) finalize_(st_), st_ = nullptr;
+        if (prepare_(db_, sql, -1, &st_, nullptr) != 0) return false;
+        if (!arg.empty() && bind_(st_, 1, arg.c_str(), (int)arg.size(), nullptr) != 0) return false;
+        int r;
+        while ((r = step_(st_)) == 100) row();  // SQLITE_ROW
+        return r == 101;                       // SQLITE_DONE
+    }
+    std::wstring Text(int i) {
+        auto p = (const char*)text_(st_, i);
+        return p ? std::wstring(winrt::to_hstring(p)) : std::wstring();
+    }
+    int64_t Int64At(int i) { return int_(st_, i); }
+    std::vector<uint8_t> Blob(int i) {
+        auto p = (const uint8_t*)blob_(st_, i);
+        int n = bytes_(st_, i);
+        return p && n > 0 ? std::vector<uint8_t>(p, p + n) : std::vector<uint8_t>();
+    }
+};
+
+static bool ReadShortcuts(const std::wstring& file, std::vector<newtab::Site>& out) {
+    DiaDb db(file);
+    return db.Each("SELECT short_name, keyword, url FROM keywords WHERE is_active = 1", "", [&] {
+        std::wstring name = db.Text(0), key = db.Text(1), url = db.Text(2);
+        if (!key.empty() && newtab::IsWebTemplate(url)) out.push_back(newtab::ShortcutSite(name, key, url));
+    });
+}
+
+// On a worker thread, as the bar opens. A failed read keeps what was read before.
+static void RefreshShortcuts() {
+    {
+        std::lock_guard<std::mutex> lk(g_shortcutsMx);
+        if (NowMs() - g_shortcutsAt < 10000) return;
+        g_shortcutsAt = NowMs();
+    }
+    for (const auto& root : DiaUserDataRoots()) {
+        std::vector<newtab::Site> found;
+        if (!ReadShortcuts(DiaProfileDir(root) + L"\\Web Data", found)) continue;
+        std::lock_guard<std::mutex> lk(g_shortcutsMx);
+        if (found.size() != g_shortcuts.size()) Log("site search: %zu shortcuts of yours", found.size());
+        g_shortcuts = std::move(found);
+        return;
+    }
+    Log("site search: couldn't read your shortcuts");
+}
+
+// Your top and recent sites, from the profile's history. Only while the patch is on, kept in memory only, and
+// never logged.
+struct TopSite {
+    std::wstring url, title;
+    std::wstring tabTitle;  // an open tab with this title is the page (empty: can't be told)
+    winrt::Windows::Storage::Streams::IRandomAccessStream icon{nullptr};
+    bool whole = false;  // stands for the site, not for one page of it
+};
+static std::mutex g_topSitesMx;
+static std::vector<TopSite> g_topSites;
+static double g_topSitesAt = -1e9;
+static void PostTopSitesReady();
+
+static bool TopSitesOn() { return FloatingNewTabOn() && Engine_TweakOn(L"floatingNewTabSites"); }
+
+// The sites you hid with a row's x, one host per line. Delete a line to have it back.
+static std::wstring HiddenSitesFile() { return Engine_Dir() + L"\\hidden-sites.txt"; }
+
+static std::vector<std::wstring> HiddenSites() {
+    std::vector<std::wstring> out;
+    std::ifstream in(HiddenSitesFile());
+    for (std::string line; std::getline(in, line);)
+        if (auto host = newtab::Trim(std::wstring(winrt::to_hstring(line))); !host.empty()) out.push_back(host);
+    return out;
+}
+
+static bool ReadTopSites(const std::wstring& profile, std::vector<TopSite>& out) {
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    int64_t now = (int64_t)(((uint64_t)ft.dwHighDateTime << 32 | ft.dwLowDateTime) / 10);  // as Chromium: us since 1601
+    std::vector<newtab::Visited> history;
+    {
+        DiaDb db(profile + L"\\History");
+        if (!db.Each("SELECT url, title, visit_count, typed_count, last_visit_time FROM urls "
+                     "WHERE hidden = 0 AND url LIKE 'http%' ORDER BY last_visit_time DESC LIMIT 4000", "", [&] {
+                history.push_back({db.Text(0), db.Text(1), (int)db.Int64At(2), (int)db.Int64At(3),
+                                   (std::max)(0.0, (double)(now - db.Int64At(4)) / 86400e6)});
+            }))
+            return false;
+    }
+    DiaDb icons(profile + L"\\Favicons");
+    for (auto const& v : newtab::PickSites(history, 3, 2, HiddenSites())) {
+        TopSite site{v.url, v.title, newtab::TellingTitle(v, history)};
+        std::wstring host, path;
+        newtab::SplitUrl(v.url, host, path);
+        site.whole = out.size() < 3 || path == L"/";
+        std::vector<uint8_t> image;
+        icons.Each("SELECT b.image_data FROM icon_mapping m JOIN favicon_bitmaps b ON b.icon_id = m.icon_id "
+                   "WHERE m.page_url = ? ORDER BY b.width DESC LIMIT 1", winrt::to_string(v.url), [&] { image = icons.Blob(0); });
+        if (!image.empty()) try {
+            namespace wss = winrt::Windows::Storage::Streams;
+            wss::InMemoryRandomAccessStream mem;
+            wss::DataWriter writer(mem);
+            writer.WriteBytes(image);
+            writer.StoreAsync().get();
+            writer.DetachStream();
+            mem.Seek(0);
+            site.icon = mem;
+        } catch (...) {
+        }
+        out.push_back(std::move(site));
+    }
+    return true;
+}
+
+// On a worker thread, as the bar opens.
+static std::atomic<bool> g_topSitesChanged{false};  // put up the new list, though one is showing
+
+static void RefreshTopSites(bool changed = false) {
+    if (!TopSitesOn()) {
+        std::lock_guard<std::mutex> lk(g_topSitesMx);
+        g_topSites.clear();
+        g_topSitesAt = -1e9;
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_topSitesMx);
+        if (NowMs() - g_topSitesAt < 5000) return;
+        g_topSitesAt = NowMs();
+    }
+    double started = NowMs();
+    for (const auto& root : DiaUserDataRoots()) {
+        std::vector<TopSite> found;
+        if (!ReadTopSites(DiaProfileDir(root), found)) continue;
+        Log("top sites: %zu read in %.0f ms", found.size(), NowMs() - started);
+        {
+            std::lock_guard<std::mutex> lk(g_topSitesMx);
+            g_topSites = std::move(found);
+        }
+        if (changed) g_topSitesChanged = true;
+        return PostTopSitesReady();
+    }
+    Log("top sites: couldn't read the history");
 }
 
 // Hands `url` to Dia's own launch handler the way a second `Dia.exe <url>` does (Windows App SDK AppInstance
@@ -736,14 +974,16 @@ static bool RedirectLaunchToSelf(const std::wstring& exePath, const std::wstring
 }
 
 // Opens a typed URL or search query directly in a new foreground tab without visiting the New Tab page.
-static void OpenInNewTabDirect(const std::wstring& rawInput) {
+// site: a site's search template to use in place of the default search engine's; search: never an address.
+static void OpenInNewTabDirect(const std::wstring& rawInput, const std::wstring& site = L"", bool search = false) {
     std::wstring trimmed = newtab::Trim(rawInput);
     if (trimmed.empty()) return;
-    std::thread([trimmed] {
+    std::thread([trimmed, site, search] {
         HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         try {
-            std::wstring searchTpl = DiaDefaultSearchTemplate();
-            std::wstring url = newtab::ResolveCommandBarInput(trimmed, searchTpl);
+            std::wstring searchTpl = site.empty() ? DiaDefaultSearchTemplate() : site;
+            std::wstring url = search ? newtab::FormatSearchUrl(searchTpl, trimmed)
+                                      : newtab::ResolveCommandBarInput(trimmed, searchTpl);
             if (url.empty()) {
                 if (SUCCEEDED(co)) CoUninitialize();
                 return;
@@ -856,16 +1096,680 @@ static mux::DependencyObject SelectedSuggestionContainer(const mux::FrameworkEle
     return nullptr;
 }
 
-static void DismissPopoverAndOpen(const std::wstring& destination) {
-    Log("floating new tab: submit (%zu chars)", destination.size());
+static void DismissPopoverAndOpen(const std::wstring& destination, const std::wstring& site = L"", bool search = false) {
+    Log("floating new tab: submit (%zu chars%s)", destination.size(), site.empty() ? "" : ", site search");
     ResetNewTabMode();
     SendKeys({{VK_ESCAPE, true}, {VK_ESCAPE, false}});
-    OpenInNewTabDirect(destination);
+    OpenInNewTabDirect(destination, site, search);
+}
+
+// ---------------------------------------------------------------- Site search with Tab
+// As in Arc: type a site's name or shortcut in the floating bar and it offers "Ask ChatGPT  Tab". Tab empties
+// the box and what you type next is searched for there; Backspace in the empty box goes back.
+struct SiteSearch {
+    winrt::weak_ref<muxc::RichEditBox> box;
+    newtab::Site site;     // offered, or searched when on
+    bool on = false;
+    muxc::Border hint{nullptr};  // on the right of the box: the offer, then the site's name
+    muxc::TextBlock label{nullptr};
+    muxc::Border key{nullptr};
+    winrt::weak_ref<mux::FrameworkElement> host;  // the text's area, kept clear of the hint while on
+    mux::Thickness hostMargin{};
+    winrt::hstring placeholder;
+    winrt::weak_ref<muxc::TextBlock> button;  // the send button's words: Dia would name its own search engine
+    winrt::hstring buttonText;                // what Dia last wanted there
+    int64_t buttonToken = 0;
+    // Dia's suggestions are for its own search engine, not the site: kept away while on.
+    winrt::weak_ref<mux::FrameworkElement> suggestions, bar;
+    int64_t suggestionsToken = 0;
+    mux::VerticalAlignment barAlign = mux::VerticalAlignment::Stretch;
+};
+static thread_local SiteSearch t_site;
+static thread_local std::vector<winrt::weak_ref<muxc::RichEditBox>> t_siteBoxes;
+static std::atomic<bool> g_siteOn{false};
+static std::atomic<bool> g_siteEmpty{false};  // searching a site, nothing typed yet (for the key hook)
+
+static void EndSiteSearch() {
+    g_siteOn = g_siteEmpty = false;
+    auto s = std::move(t_site);
+    t_site = {};
+    try {
+        if (s.on) {
+            if (auto b = s.button.get()) {
+                b.UnregisterPropertyChangedCallback(muxc::TextBlock::TextProperty(), s.buttonToken);
+                b.Text(s.buttonText);
+            }
+            if (auto l = s.suggestions.get()) {
+                l.UnregisterPropertyChangedCallback(mux::UIElement::VisibilityProperty(), s.suggestionsToken);
+                l.Visibility(mux::Visibility::Visible);
+            }
+            if (auto b = s.bar.get()) b.VerticalAlignment(s.barAlign);
+            if (auto h = s.host.get()) h.Margin(s.hostMargin);
+            if (auto b = s.box.get()) b.PlaceholderText(s.placeholder);
+        }
+        if (s.hint) {
+            auto parent = muxm::VisualTreeHelper::GetParent(s.hint).try_as<muxc::Panel>();
+            uint32_t i;
+            if (parent && parent.Children().IndexOf(s.hint, i)) parent.Children().RemoveAt(i);
+        }
+    } catch (...) {
+    }
+}
+
+// What was typed, without the rest of an address Dia fills in, selected, after it ("youtube" + ".com").
+static std::wstring TypedPart(const muxc::RichEditBox& box) {
+    std::wstring text = ReadQueryText(box);
+    auto sel = box.Document().Selection();
+    int from = (std::min)(sel.StartPosition(), sel.EndPosition()), to = (std::max)(sel.StartPosition(), sel.EndPosition());
+    if (from > 0 && to > from && from < (int)text.size() && to >= (int)newtab::Trim(text).size()) text.resize(from);
+    return text;
+}
+
+static bool MakeSiteHint(const muxc::RichEditBox& box) {
+    if (t_site.hint) return true;
+    muxc::Grid area{nullptr};
+    for (auto d = muxm::VisualTreeHelper::GetParent(box); d && !area; d = muxm::VisualTreeHelper::GetParent(d))
+        if (auto g = d.try_as<muxc::Grid>(); g && g.Name() == L"QueryInputArea") area = g;
+    if (!area) return false;
+    muxc::TextBlock label, tab;
+    for (auto const& t : {label, tab}) {
+        t.Foreground(box.Foreground());
+        t.FontSize(12);
+        t.VerticalAlignment(mux::VerticalAlignment::Center);
+    }
+    label.Opacity(0.65);
+    tab.Text(L"Tab");
+    tab.Opacity(0.8);
+    muxc::Border key;
+    key.Child(tab);
+    key.Padding({6, 1, 6, 2});
+    key.Margin({8, 0, 0, 0});
+    key.CornerRadius({4, 4, 4, 4});
+    key.Background(muxm::SolidColorBrush({0x38, 0x80, 0x80, 0x80}));
+    key.VerticalAlignment(mux::VerticalAlignment::Center);
+    muxc::StackPanel row;
+    row.Orientation(muxc::Orientation::Horizontal);
+    row.Children().Append(label);
+    row.Children().Append(key);
+    muxc::Border hint;
+    hint.Child(row);
+    hint.Height(24);
+    hint.Padding({8, 0, 0, 0});
+    hint.Margin({0, 4, 36, 0});  // (left of Dia's clear button, level with the text)
+    hint.CornerRadius({6, 6, 6, 6});
+    hint.HorizontalAlignment(mux::HorizontalAlignment::Right);
+    hint.VerticalAlignment(mux::VerticalAlignment::Top);
+    hint.IsHitTestVisible(false);
+    if (auto n = area.ColumnDefinitions().Size()) muxc::Grid::SetColumnSpan(hint, (int)n);
+    area.Children().Append(hint);
+    t_site.hint = hint;
+    t_site.label = label;
+    t_site.key = key;
+    return true;
+}
+
+static void RefreshSiteSearch() {
+    auto box = t_site.box.get();
+    if (!box || !BarOpen()) return;
+    if (t_site.on) {
+        g_siteEmpty = newtab::Trim(ReadQueryText(box)).empty();
+        return;
+    }
+    auto mine = DiaShortcuts();
+    auto site = g_newTabClearOnOpen.load() ? nullptr : newtab::MatchSite(TypedPart(box), mine);
+    if (!site) {
+        if (t_site.hint) t_site.hint.Visibility(mux::Visibility::Collapsed);
+        t_site.site = {};
+        return;
+    }
+    if (!MakeSiteHint(box)) return;
+    t_site.site = *site;
+    t_site.label.Text((site->ask ? L"Ask " : L"Search ") + site->name);
+    t_site.hint.Visibility(mux::Visibility::Visible);
+}
+
+// ---------------------------------------------------------------- Top and recent sites
+// While nothing is typed, the floating bar lists them where Dia's suggestions come once you type: rows of ours in
+// Dia's own card, which grows around them. Up and Down pick one, Enter or a click opens it in the new tab.
+struct TopSiteRows {
+    muxc::StackPanel panel{nullptr};
+    std::vector<std::wstring> urls, tabs;  // tabs: the title of the open tab to switch to, or empty
+    std::vector<bool> whole;
+    std::vector<winrt::weak_ref<muxc::UserControl>> tiles;  // or the pinned icon to switch to
+    int selected = -1, hovered = -1, pressed = -1;
+    winrt::weak_ref<mux::FrameworkElement> layout;  // made taller by us
+    // Dia's own suggestions, in the same place (for the address Ctrl+L starts with): kept away meanwhile.
+    winrt::weak_ref<mux::UIElement> list;
+    int64_t listToken = 0;
+    bool listShown = false;  // Dia wants them seen
+};
+static muxc::UserControl OpenTabTitled(const mux::XamlRoot& root, const std::wstring& title);
+static void SwitchToTab(const mux::XamlRoot& root, const std::wstring& title);
+static std::vector<muxc::UserControl> DockTiles(const mux::XamlRoot& root);
+static bool InSidebarView(const mux::FrameworkElement& el);
+static thread_local TopSiteRows t_rows;
+static std::atomic<bool> g_topSitesShown{false}, g_topSitePicked{false};  // (for the key hook)
+
+static void HideTopSites() {
+    g_topSitesShown = g_topSitePicked = false;
+    auto r = std::move(t_rows);
+    t_rows = {};
+    try {
+        if (auto l = r.layout.get()) l.ClearValue(mux::FrameworkElement::MinHeightProperty());
+        if (auto l = r.list.get()) {
+            l.UnregisterPropertyChangedCallback(mux::UIElement::VisibilityProperty(), r.listToken);
+            if (r.listShown) l.Visibility(mux::Visibility::Visible);
+        }
+        if (!r.panel) return;
+        // Out of sight now, out of the tree a little later: a row taken away while WinUI is still handling the
+        // pointer on it crashes Dia.
+        r.panel.IsHitTestVisible(false);
+        r.panel.Visibility(mux::Visibility::Collapsed);
+        AfterFrames(3, [panel = r.panel] {
+            auto parent = muxm::VisualTreeHelper::GetParent(panel).try_as<muxc::Panel>();
+            uint32_t i;
+            if (parent && parent.Children().IndexOf(panel, i)) parent.Children().RemoveAt(i);
+        });
+    } catch (...) {
+    }
+}
+
+static void PaintTopSites() {
+    if (!t_rows.panel) return;
+    bool light = t_rows.panel.ActualTheme() == mux::ElementTheme::Light;
+    uint8_t c = light ? 0 : 255;
+    int i = 0;
+    for (auto const& row : t_rows.panel.Children()) {
+        uint8_t a = i == t_rows.selected ? (light ? 0x24 : 0x30) : i == t_rows.hovered ? 0x12 : 0;
+        auto border = row.as<muxc::Border>();
+        border.Background(muxm::SolidColorBrush({a, c, c, c}));  // (clear, not none: it takes clicks)
+        border.Child().as<muxc::Grid>().Children().GetAt(4).Opacity(i == t_rows.selected || i == t_rows.hovered ? 0.8 : 0);
+        i++;
+    }
+}
+
+// Dia may hold its popover at the height it worked out without our rows: then we make room.
+static void FitTopSites() {
+    if (!t_rows.panel || t_rows.layout.get()) return;
+    mux::FrameworkElement card{nullptr}, layout{nullptr};
+    for (mux::DependencyObject d = t_rows.panel; d && !layout; d = muxm::VisualTreeHelper::GetParent(d))
+        if (auto fe = d.try_as<mux::FrameworkElement>()) {
+            if (fe.Name() == L"CommandBarCard") card = fe;
+            if (fe.Name() == L"PopoverLayoutRoot") layout = fe;
+        }
+    auto grid = muxm::VisualTreeHelper::GetParent(t_rows.panel).try_as<muxc::Grid>();
+    if (!card || !layout || !grid) return;
+    double need = 24;  // (the card's padding)
+    for (auto const& r : grid.RowDefinitions()) need += r.ActualHeight();
+    bool grew = layout.ActualHeight() >= need - 1;
+    Log("top sites: %d rows, bar %.0f high, needs %.0f%s", (int)t_rows.urls.size(), layout.ActualHeight(), need, grew ? "" : ": made taller");
+    if (grew) return;
+    layout.MinHeight(need);
+    t_rows.layout = winrt::make_weak(layout);
+}
+
+static void ShowDressedBar();
+static unsigned HideDressedBar();
+static bool DressedBarIs(unsigned id);
+// From the Ctrl+L bar, in the tab you're on: Dia opens what's in its box on Enter, so the address goes there. Out
+// of sight, as it's Dia's suggestions for that address that would show.
+static void OpenInThisTab(const std::wstring& url) {
+    auto box = t_site.box.get();
+    if (!box || !g_pageBar.load() || t_page.done) return;
+    Log("page bar: open (%zu chars)", url.size());
+    t_page.done = true;
+    EndSiteSearch();
+    HideTopSites();
+    unsigned id = HideDressedBar();
+    box.Document().SetText(winrt::Microsoft::UI::Text::TextSetOptions::None, url);
+    box.Document().Selection().SetRange((int)url.size(), (int)url.size());
+    AfterFrames(8, [layout = t_page.layout] {
+        auto l = layout.get();
+        if (!l || !l.IsLoaded() || l.Visibility() != mux::Visibility::Visible) return;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+        if (pid == GetCurrentProcessId()) SendKeys({{VK_RETURN, true}, {VK_RETURN, false}});
+    });
+    AfterFrames(60, [id] {
+        if (DressedBarIs(id)) ShowDressedBar();  // (still open: something went wrong, don't leave it unseen)
+    });
+}
+
+// The tabs pinned as icons above the list have no title anywhere, only their icon: a site whose icon is the same
+// as one of them is that tab.
+static thread_local std::map<std::wstring, winrt::weak_ref<muxc::UserControl>> t_siteTiles;  // as last found, by address
+
+static void SetRowTile(size_t i, const muxc::UserControl& tile) {
+    if (!t_rows.panel || i >= t_rows.tiles.size() || !t_rows.tabs[i].empty()) return;
+    t_rows.tiles[i] = tile ? winrt::make_weak(tile) : winrt::weak_ref<muxc::UserControl>{};
+    auto cells = t_rows.panel.Children().GetAt((uint32_t)i).as<muxc::Border>().Child().as<muxc::Grid>().Children();
+    cells.GetAt(1).as<muxc::TextBlock>().MaxWidth(tile ? 360 : 430);
+    cells.GetAt(3).as<muxc::TextBlock>().Text(tile ? L"Switch to tab" : L"");
+}
+
+static winrt::fire_and_forget MatchDockTiles(int tries) {
+    try {
+        auto panel = t_rows.panel;
+        if (!panel || !panel.XamlRoot()) co_return;
+        auto pixels = [](mux::UIElement el) -> wf::IAsyncOperation<winrt::Windows::Storage::Streams::IBuffer> {
+            muxm::Imaging::RenderTargetBitmap shot;
+            co_await shot.RenderAsync(el);
+            co_return co_await shot.GetPixelsAsync();
+        };
+        auto bytes = [](const winrt::Windows::Storage::Streams::IBuffer& b) {
+            return b ? std::vector<uint8_t>(b.data(), b.data() + b.Length()) : std::vector<uint8_t>{};
+        };
+        std::vector<muxc::UserControl> tiles;
+        std::vector<std::vector<uint8_t>> tileIcons;
+        for (auto const& tile : DockTiles(panel.XamlRoot())) {
+            auto img = FindVisual(tile, [](const mux::DependencyObject& d) {
+                auto i = d.try_as<muxc::Image>();
+                return i && i.Source() && i.ActualWidth() >= 8 && ShownOnScreen(i);
+            }).try_as<muxc::Image>();
+            if (!img) continue;
+            tileIcons.push_back(bytes(co_await pixels(img)));
+            tiles.push_back(tile);
+        }
+        if (tiles.empty() || t_rows.panel != panel) co_return;
+        std::vector<std::vector<double>> diff;
+        bool blank = false;
+        for (uint32_t r = 0; r < panel.Children().Size(); r++) {
+            diff.emplace_back();
+            if (t_rows.panel != panel) co_return;
+            if (!t_rows.whole[r] || !t_rows.tabs[r].empty()) continue;
+            auto img = panel.Children().GetAt(r).as<muxc::Border>().Child().as<muxc::Grid>().Children().GetAt(0).try_as<muxc::Image>();
+            if (!img) continue;
+            auto icon = bytes(co_await pixels(img));
+            if (newtab::IconDifference(icon, icon) == 255) blank = true;  // (not loaded yet)
+            for (auto const& t : tileIcons) diff.back().push_back(newtab::IconDifference(icon, t));
+        }
+        if (t_rows.panel != panel) co_return;  // (closed, or typing began)
+        if (blank && tries > 1) {
+            AfterFrames(6, [tries] { MatchDockTiles(tries - 1); });
+            co_return;
+        }
+        auto pairs = newtab::PairIcons(diff, 16);
+        std::string scores;
+        for (size_t r = 0; r < pairs.size(); r++) {
+            if (diff[r].empty()) continue;
+            char s[32];
+            sprintf_s(s, " %.0f%s", *std::min_element(diff[r].begin(), diff[r].end()), pairs[r] >= 0 ? "=" : "");
+            scores += s;
+            auto tile = pairs[r] >= 0 ? tiles[pairs[r]] : muxc::UserControl{nullptr};
+            SetRowTile(r, tile);
+            if (tile) t_siteTiles[t_rows.urls[r]] = winrt::make_weak(tile);
+            else t_siteTiles.erase(t_rows.urls[r]);
+        }
+        Log("top sites: %zu pinned icons, closest%s", tiles.size(), scores.c_str());
+    } catch (winrt::hresult_error const& e) {
+        Log("top sites: pinned icons 0x%08lx", (unsigned long)e.code());
+    } catch (...) {
+    }
+}
+
+static void HideSite(int index) {
+    if (!t_rows.panel || index < 0 || index >= (int)t_rows.urls.size()) return;
+    std::wstring host, path;
+    newtab::SplitUrl(t_rows.urls[index], host, path);
+    t_rows.panel.Children().GetAt((uint32_t)index).Opacity(0.4);  // (until the list is read again)
+    std::thread([host] {
+        try {
+            {
+                std::ofstream file(HiddenSitesFile(), std::ios::app);
+                file << winrt::to_string(host) << "\n";
+                if (!file.flush()) return Log("top sites: couldn't write hidden-sites.txt");
+            }
+            Log("top sites: one hidden");
+            {
+                std::lock_guard<std::mutex> lk(g_topSitesMx);
+                g_topSitesAt = -1e9;
+            }
+            HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            RefreshTopSites(true);
+            if (SUCCEEDED(co)) CoUninitialize();
+        } catch (...) {
+        }
+    }).detach();
+}
+
+static void OpenTopSite(int index) {
+    if (!t_rows.panel || index < 0 || index >= (int)t_rows.urls.size()) return;
+    std::wstring url = t_rows.urls[index], tab = t_rows.tabs[index];
+    auto root = t_rows.panel.XamlRoot();
+    bool page = !InNewTabMode();
+    auto tile = t_rows.tiles[index].get();
+    if (tile && !(tile.IsLoaded() && tile.XamlRoot() == root && InSidebarView(tile))) tile = nullptr;
+    if (!tile && (tab.empty() || !OpenTabTitled(root, tab))) return page ? OpenInThisTab(url) : DismissPopoverAndOpen(url);
+    auto layout = page ? t_page.layout : t_newTabLayout;
+    if (page) EndSiteSearch(), HideTopSites(), t_page.done = true;
+    else ResetNewTabMode();
+    SendKeys({{VK_ESCAPE, true}, {VK_ESCAPE, false}});
+    auto pinned = tile ? winrt::make_weak(tile) : winrt::weak_ref<muxc::UserControl>{};
+    AfterFrames(8, [weak = winrt::make_weak(root), layout, tab, pinned] {  // (once the bar is gone)
+        auto l = layout.get();
+        bool open = l && l.IsLoaded() && l.Visibility() == mux::Visibility::Visible;
+        if (open) SendKeys({{VK_ESCAPE, true}, {VK_ESCAPE, false}});  // (with an address in it, it may take two)
+        AfterFrames(open ? 8 : 1, [weak, tab, pinned] {
+            if (tab.empty()) {
+                auto t = pinned.get();
+                if (!t || !t.IsLoaded() || !Media_TapTab(winrt::get_abi(t))) Log("top sites: the pinned tab is gone");
+            } else if (auto r = weak.get()) SwitchToTab(r, tab);
+        });
+    });
+}
+
+constexpr int kHidePressed = 1000;  // TopSiteRows::pressed for a row's x: this + the row
+
+static muxc::Border TopSiteRow(const TopSite& site, bool open, int index, const muxm::Brush& ink) {
+    muxc::Grid cells;
+    for (auto width : {mux::GridLength{26, mux::GridUnitType::Pixel}, mux::GridLength{0, mux::GridUnitType::Auto},
+                       mux::GridLength{1, mux::GridUnitType::Star}, mux::GridLength{0, mux::GridUnitType::Auto},
+                       mux::GridLength{30, mux::GridUnitType::Pixel}}) {
+        muxc::ColumnDefinition col;
+        col.Width(width);
+        cells.ColumnDefinitions().Append(col);
+    }
+    mux::FrameworkElement icon{nullptr};
+    if (site.icon) {
+        muxm::Imaging::BitmapImage bmp;
+        bmp.DecodePixelWidth(32);
+        bmp.SetSourceAsync(site.icon.CloneStream());
+        muxc::Image img;
+        img.Source(bmp);
+        icon = img;
+    } else {
+        muxc::FontIcon globe;
+        globe.Glyph(L"\uE774");
+        globe.FontSize(16);
+        globe.Foreground(ink);
+        globe.Opacity(0.7);
+        icon = globe;
+    }
+    icon.Width(16);
+    icon.Height(16);
+    icon.HorizontalAlignment(mux::HorizontalAlignment::Left);
+    icon.VerticalAlignment(mux::VerticalAlignment::Center);
+    cells.Children().Append(icon);
+    muxc::TextBlock title, address, tab;
+    for (auto const& t : {title, address, tab}) {
+        t.Foreground(ink);
+        t.FontSize(14);
+        t.TextTrimming(mux::TextTrimming::CharacterEllipsis);
+        t.TextWrapping(mux::TextWrapping::NoWrap);
+        t.VerticalAlignment(mux::VerticalAlignment::Center);
+        cells.Children().Append(t);
+    }
+    title.Text(site.title);
+    title.FontWeight({600});
+    title.MaxWidth(open ? 360 : 430);
+    muxc::Grid::SetColumn(title, 1);
+    address.Text(L" \u2014 " + newtab::ShownAddress(site.url));
+    address.Opacity(0.55);
+    muxc::Grid::SetColumn(address, 2);
+    tab.Text(open ? L"Switch to tab" : L"");
+    tab.FontSize(12);
+    tab.Opacity(0.7);
+    tab.Margin({12, 0, 0, 0});
+    muxc::Grid::SetColumn(tab, 3);
+    // The x that hides the site, shown on the row you're on (PaintTopSites).
+    muxc::FontIcon cross;
+    cross.Glyph(L"\uE711");
+    cross.FontSize(11);
+    cross.Foreground(ink);
+    muxc::Border hide;
+    hide.Child(cross);
+    hide.Width(24);
+    hide.Height(24);
+    hide.CornerRadius({6, 6, 6, 6});
+    hide.HorizontalAlignment(mux::HorizontalAlignment::Right);
+    hide.VerticalAlignment(mux::VerticalAlignment::Center);
+    hide.Background(muxm::SolidColorBrush({0, 0, 0, 0}));  // (clear, not none: it takes clicks)
+    hide.Opacity(0);
+    muxc::ToolTipService::SetToolTip(hide, winrt::box_value(L"Don't suggest this site"));
+    muxc::Grid::SetColumn(hide, 4);
+    cells.Children().Append(hide);
+    auto shade = [](wf::IInspectable const& s, uint8_t alpha) {
+        auto b = s.as<muxc::Border>();
+        uint8_t c = b.ActualTheme() == mux::ElementTheme::Light ? 0 : 255;
+        b.Background(muxm::SolidColorBrush({alpha, c, c, c}));
+    };
+    hide.PointerEntered([shade](auto&& s, auto&&) { shade(s, 0x24); });
+    hide.PointerExited([shade, index](auto&& s, auto&&) {
+        shade(s, 0);
+        if (t_rows.pressed == kHidePressed + index) t_rows.pressed = -1;
+    });
+    hide.PointerPressed([index](wf::IInspectable const& s, mux::Input::PointerRoutedEventArgs const& e) {
+        try {
+            if (!BarOpen() || !e.GetCurrentPoint(s.as<mux::UIElement>()).Properties().IsLeftButtonPressed()) return;
+            e.Handled(true);  // (or the row would open)
+            t_rows.pressed = kHidePressed + index;
+        } catch (...) {
+        }
+    });
+    hide.PointerReleased([index](auto&&, mux::Input::PointerRoutedEventArgs const& e) {
+        try {
+            if (t_rows.pressed != kHidePressed + index) return;
+            t_rows.pressed = -1;
+            e.Handled(true);
+            AfterFrames(1, [index, panel = winrt::make_weak(t_rows.panel)] {
+                if (auto p = panel.get(); p && p == t_rows.panel) HideSite(index);
+            });
+        } catch (...) {
+        }
+    });
+    muxc::Border row;
+    row.Child(cells);
+    row.Height(40);
+    row.Padding({8, 0, 8, 0});
+    row.CornerRadius({8, 8, 8, 8});
+    row.PointerEntered([index](auto&&, auto&&) { t_rows.hovered = index, PaintTopSites(); });
+    row.PointerExited([index](auto&&, auto&&) {
+        if (t_rows.pressed == index) t_rows.pressed = -1;
+        if (t_rows.hovered == index) t_rows.hovered = -1, PaintTopSites();
+    });
+    row.PointerPressed([index](wf::IInspectable const& s, mux::Input::PointerRoutedEventArgs const& e) {
+        try {
+            if (!BarOpen() || index >= (int)t_rows.urls.size()) return;
+            if (!e.GetCurrentPoint(s.as<mux::UIElement>()).Properties().IsLeftButtonPressed()) return;
+            e.Handled(true);
+            t_rows.pressed = index;
+        } catch (...) {
+        }
+    });
+    // Opened once the click is over, never from inside it (see HideTopSites).
+    row.PointerReleased([index](auto&&, mux::Input::PointerRoutedEventArgs const& e) {
+        try {
+            if (t_rows.pressed != index) return;
+            t_rows.pressed = -1;
+            e.Handled(true);
+            AfterFrames(1, [index, panel = winrt::make_weak(t_rows.panel)] {
+                if (auto p = panel.get(); p && p == t_rows.panel) OpenTopSite(index);
+            });
+        } catch (...) {
+        }
+    });
+    return row;
+}
+
+static void RefreshTopSiteRows() {
+    auto box = t_site.box.get();
+    bool want = box && BarOpen() && !t_site.on && TopSitesOn();
+    if (want) {
+        std::wstring text = newtab::Trim(ReadQueryText(box));
+        if (InNewTabMode()) {
+            want = text.empty();
+        } else {  // the page's address counts as nothing typed, until it's changed
+            if (!text.empty() && !t_page.changed && text != t_page.address) {
+                bool opening = NowMs() - t_page.openedAt < 400;
+                if (opening && (t_page.address.empty() || text.find_first_of(L".:/") != std::wstring::npos)) t_page.address = text;
+                else t_page.changed = true;
+            }
+            want = !t_page.done && (text.empty() || !t_page.changed);
+        }
+    }
+    if (!want) return HideTopSites();
+    if (t_rows.panel && g_topSitesChanged.exchange(false)) HideTopSites();  // (you hid one)
+    if (t_rows.panel) return;  // (newer ones wait for the next time: the rows don't change under you)
+    std::vector<TopSite> sites;
+    {
+        std::lock_guard<std::mutex> lk(g_topSitesMx);
+        sites = g_topSites;
+    }
+    if (sites.empty()) return;
+    muxc::Grid grid{nullptr};
+    for (auto d = muxm::VisualTreeHelper::GetParent(box); d && !grid; d = muxm::VisualTreeHelper::GetParent(d))
+        if (auto g = d.try_as<muxc::Grid>(); g && g.Name() == L"CommandBarContentGrid") grid = g;
+    auto list = grid ? FindByName(grid, L"SuggestionsContent").try_as<mux::FrameworkElement>() : nullptr;
+    if (!list) return;
+    muxc::StackPanel panel;
+    panel.Margin({0, 4, 0, 0});
+    muxc::Grid::SetRow(panel, muxc::Grid::GetRow(list));
+    if (auto n = grid.ColumnDefinitions().Size()) muxc::Grid::SetColumnSpan(panel, (int)n);
+    int i = 0;
+    for (auto const& site : sites) {
+        bool open = !site.tabTitle.empty() && OpenTabTitled(box.XamlRoot(), site.tabTitle);
+        panel.Children().Append(TopSiteRow(site, open, i++, box.Foreground()));
+        t_rows.urls.push_back(site.url);
+        t_rows.tabs.push_back(open ? site.tabTitle : L"");
+        t_rows.whole.push_back(site.whole);
+        t_rows.tiles.emplace_back();
+    }
+    t_rows.panel = panel;
+    for (size_t r = 0; r < t_rows.urls.size(); r++)
+        if (auto it = t_siteTiles.find(t_rows.urls[r]); it != t_siteTiles.end() && t_rows.whole[r])
+            if (auto t = it->second.get(); t && t.IsLoaded() && t.XamlRoot() == box.XamlRoot() && InSidebarView(t)) SetRowTile(r, t);
+    AfterFrames(4, [] { MatchDockTiles(5); });
+    panel.SizeChanged([](auto&&, auto&&) {
+        AfterFrames(2, [] { FitTopSites(); });
+    });
+    grid.Children().Append(panel);
+    t_rows.list = winrt::make_weak(list.as<mux::UIElement>());
+    t_rows.listShown = list.Visibility() == mux::Visibility::Visible;
+    list.Visibility(mux::Visibility::Collapsed);
+    t_rows.listToken = list.RegisterPropertyChangedCallback(
+        mux::UIElement::VisibilityProperty(), [](mux::DependencyObject const& d, auto&&) {
+            auto l = d.try_as<mux::UIElement>();
+            if (!l || !t_rows.panel || t_rows.list.get() != l || l.Visibility() != mux::Visibility::Visible) return;
+            t_rows.listShown = true;
+            l.Visibility(mux::Visibility::Collapsed);
+        });
+    PaintTopSites();
+    g_topSitesShown = true;
+}
+
+static void MoveTopSite(int by) {
+    if (!t_rows.panel) return;
+    t_rows.selected = (std::clamp)(t_rows.selected + by, -1, (int)t_rows.urls.size() - 1);
+    g_topSitePicked = t_rows.selected >= 0;
+    PaintTopSites();
+}
+
+static void HookSiteSearch(const mux::FrameworkElement& qbox) {
+    auto box = qbox.try_as<muxc::RichEditBox>();
+    if (!box || t_site.box.get() == box) return;
+    EndSiteSearch();
+    t_site.box = winrt::make_weak(box);
+    if (!FirstSeen(t_siteBoxes, box)) return;
+    auto changed = [](auto&&, auto&&) {
+        try {
+            RefreshSiteSearch();
+            RefreshTopSiteRows();
+        } catch (...) {
+        }
+    };
+    box.TextChanged(changed);
+    box.SelectionChanged(changed);  // (Dia selects what it filled in after it sets the text)
+}
+
+// Tab in the floating bar. False when there's no site to search: the key is Dia's then.
+static bool StartSiteSearch() {
+    auto box = t_site.box.get();
+    if (!box || !BarOpen()) return false;
+    if (t_site.on) return true;
+    g_newTabClearOnOpen = false;
+    RefreshSiteSearch();
+    if (t_site.site.url.empty() || !t_site.hint) return false;
+    HideTopSites();  // (first: it brings Dia's suggestions back, which are then put away for the site)
+    auto& s = t_site;
+    s.on = true;
+    g_newTabUserArrowed = false;
+    s.placeholder = box.PlaceholderText();
+    box.PlaceholderText((s.site.ask ? L"Ask " : L"Search ") + s.site.name + L"\u2026");
+    s.label.Text(s.site.name);
+    s.label.Opacity(0.9);
+    s.key.Visibility(mux::Visibility::Collapsed);
+    s.hint.Padding({8, 0, 8, 0});
+    s.hint.Background(muxm::SolidColorBrush({0x38, 0x80, 0x80, 0x80}));
+    mux::FrameworkElement top = box;
+    for (mux::DependencyObject d = box; d; d = muxm::VisualTreeHelper::GetParent(d)) {
+        auto fe = d.try_as<mux::FrameworkElement>();
+        if (!fe) continue;
+        if (fe.Name() == L"QueryTextBoxHost") {
+            s.host = winrt::make_weak(fe);
+            s.hostMargin = fe.Margin();
+            s.hint.Measure({10000, 10000});
+            auto m = s.hostMargin;
+            m.Right += (std::max)(0.0, (double)s.hint.DesiredSize().Width - 24);  // (it ends left of the clear button)
+            fe.Margin(m);
+        }
+        top = fe;
+        if (fe.Name() == L"CommandBarContainerRoot") break;
+    }
+    if (auto button = FindByName(top, L"SubmitButtonText").try_as<muxc::TextBlock>()) {
+        s.button = winrt::make_weak(button);
+        s.buttonText = button.Text();
+        s.buttonToken = button.RegisterPropertyChangedCallback(
+            muxc::TextBlock::TextProperty(), [](mux::DependencyObject const& d, auto&&) {
+                auto b = d.try_as<muxc::TextBlock>();
+                if (!b || !t_site.on || b.Text() == t_site.site.name) return;
+                t_site.buttonText = b.Text();
+                b.Text(t_site.site.name);
+            });
+        button.Text(s.site.name);
+    }
+    if (auto list = FindByName(top, L"SuggestionsContent").try_as<mux::FrameworkElement>();
+        list && list.Visibility() == mux::Visibility::Visible) {
+        s.suggestions = winrt::make_weak(list);
+        s.suggestionsToken = list.RegisterPropertyChangedCallback(
+            mux::UIElement::VisibilityProperty(), [](mux::DependencyObject const& d, auto&&) {
+                if (auto l = d.try_as<mux::UIElement>(); l && t_site.on && l.Visibility() == mux::Visibility::Visible)
+                    l.Visibility(mux::Visibility::Collapsed);
+            });
+        list.Visibility(mux::Visibility::Collapsed);
+        s.bar = winrt::make_weak(top);  // as tall as what's left in it, whatever room Dia keeps for them
+        s.barAlign = top.VerticalAlignment();
+        top.VerticalAlignment(mux::VerticalAlignment::Top);
+    }
+    ClearQueryText(box);
+    g_siteOn = g_siteEmpty = true;
+    Log("site search: on");
+    return true;
+}
+
+// Backspace in the empty box: back to the ordinary bar.
+static void LeaveSiteSearch() {
+    auto box = t_site.box.get();
+    if (!box || !t_site.on || !newtab::Trim(ReadQueryText(box)).empty()) return;
+    EndSiteSearch();
+    t_site.box = winrt::make_weak(box);
+    RefreshTopSiteRows();
+}
+
+// The search a picked suggestion's words belong to: the site's, also when typed as "yt cats".
+static std::wstring CurrentSiteTemplate(const mux::FrameworkElement& bar) {
+    if (t_site.on) return t_site.site.url;
+    auto qbox = FindQueryBoxInBar(bar);
+    std::wstring query;
+    auto mine = DiaShortcuts();
+    auto site = qbox ? newtab::TypedShortcut(ReadQueryText(qbox), mine, query) : nullptr;
+    return site ? site->url : L"";
 }
 
 static void OnCommandBarPopoverVisibility(const mux::FrameworkElement& layout) {
     bool vis = layout.Visibility() == mux::Visibility::Visible;
     if (!vis) {
+        if (auto b = t_newTabServed.get(); b && FindCommandBarInLayout(layout) == b) t_newTabServed = nullptr;
+        if (t_page.layout.get() == layout) ResetPageBar();
         if (t_newTabLayout.get() == layout) ResetNewTabMode();
     } else if (g_newTabMode.load() && FindCommandBarInLayout(layout)) {
         g_newTabLayoutVisible = true;
@@ -875,6 +1779,14 @@ static void OnCommandBarPopoverVisibility(const mux::FrameworkElement& layout) {
 
 static void NoteCloseAsked();
 static void HandleFloatingNewTabSubmit() {
+    if (!InNewTabMode() && g_pageBar.load() && t_site.box.get()) {  // Ctrl+L: a site's search or a picked row
+        if (t_rows.selected >= 0) return OpenTopSite(t_rows.selected);
+        if (t_site.on) {
+            std::wstring text = newtab::Trim(ReadQueryText(t_site.box.get()));
+            return OpenInThisTab(text.empty() ? newtab::SiteHome(t_site.site.url) : newtab::FormatSearchUrl(t_site.site.url, text));
+        }
+        return SendKeys({{VK_RETURN, true}, {VK_RETURN, false}});
+    }
     auto layout = t_newTabLayout.get();
     auto bar = layout && layout.Visibility() == mux::Visibility::Visible ? FindCommandBarInLayout(layout) : nullptr;
     if (!bar) {
@@ -891,8 +1803,10 @@ static void HandleFloatingNewTabSubmit() {
         SendKeys({{VK_RETURN, true}, {VK_RETURN, false}});
         return;
     }
+    if (t_rows.selected >= 0 && t_rows.selected < (int)t_rows.urls.size())
+        return OpenTopSite(t_rows.selected);
     std::wstring dest;
-    if (g_newTabUserArrowed.load()) {
+    if (g_newTabUserArrowed.load() && !t_site.on) {  // (searching a site, the suggestions are hidden)
         if (auto row = SelectedSuggestionContainer(bar)) {
             bool isSwitch = false;
             dest = ExtractSuggestionRowDestination(row, isSwitch);
@@ -904,9 +1818,16 @@ static void HandleFloatingNewTabSubmit() {
             }
         }
     }
-    if (dest.empty()) {
-        if (auto qbox = FindQueryBoxInBar(bar)) dest = newtab::Trim(ReadQueryText(qbox));
+    if (!dest.empty()) return DismissPopoverAndOpen(dest, CurrentSiteTemplate(bar));
+    if (auto qbox = FindQueryBoxInBar(bar)) dest = newtab::Trim(ReadQueryText(qbox));
+    if (t_site.on) {
+        std::wstring site = t_site.site.url;
+        if (dest.empty()) return DismissPopoverAndOpen(newtab::SiteHome(site));
+        return DismissPopoverAndOpen(dest, site, true);
     }
+    std::wstring query;
+    auto mine = DiaShortcuts();
+    if (auto site = newtab::TypedShortcut(dest, mine, query)) return DismissPopoverAndOpen(query, site->url, true);
     if (dest.empty()) {
         ResetNewTabMode();
         SendKeys({{VK_ESCAPE, true}, {VK_ESCAPE, false}});
@@ -920,12 +1841,31 @@ static void HookFloatingCommandBar(const mux::FrameworkElement& layout, const mu
 
     if (FirstSeen(t_hookedCommandBars, bar)) {
         auto weakBar = winrt::make_weak(bar);
+        // Dia closes the bar by taking it out of the window, not by hiding it: what's known about it ends then.
+        bar.Unloaded([weakBar](auto&&, auto&&) {
+            try {
+                auto b = weakBar.get();
+                if (!b || b.IsLoaded()) return;  // (only moved)
+                if (t_newTabServed.get() == b) t_newTabServed = nullptr;
+                if (t_page.bar.get() == b) ResetPageBar();
+            } catch (...) {
+            }
+        });
+        // And may put the same one back.
+        bar.Loaded([weakBar](auto&&, auto&&) {
+            try {
+                for (mux::DependencyObject d = weakBar.get(); d; d = muxm::VisualTreeHelper::GetParent(d))
+                    if (auto fe = d.try_as<mux::FrameworkElement>(); fe && fe.Name() == L"PopoverLayoutRoot")
+                        return PlaceCommandBar(fe);
+            } catch (...) {
+            }
+        });
         bar.AddHandler(
             mux::UIElement::PointerPressedEvent(),
             winrt::box_value(mux::Input::PointerEventHandler([weakBar](wf::IInspectable const&,
                                                                        mux::Input::PointerRoutedEventArgs const& e) {
                 try {
-                    if (!InNewTabMode()) return;
+                    if (!InNewTabMode() && !(g_pageBar.load() && t_site.on)) return;
                     auto barEl = weakBar.get();
                     if (!barEl) return;
                     if (!e.GetCurrentPoint(barEl).Properties().IsLeftButtonPressed()) return;
@@ -947,10 +1887,10 @@ static void HookFloatingCommandBar(const mux::FrameworkElement& layout, const mu
                     if (submitBtn) {
                         submitBtn.ReleasePointerCaptures();
                         e.Handled(true);
-                        HandleFloatingNewTabSubmit();
+                        AfterFrames(1, [] { HandleFloatingNewTabSubmit(); });  // (not from inside the click)
                         return;
                     }
-                    if (!rowItem) return;
+                    if (!rowItem || !InNewTabMode()) return;
                     bool isSwitch = false;
                     std::wstring dest = ExtractSuggestionRowDestination(rowItem, isSwitch);
                     if (isSwitch) {
@@ -960,7 +1900,9 @@ static void HookFloatingCommandBar(const mux::FrameworkElement& layout, const mu
                     if (dest.empty()) return;
                     rowItem.ReleasePointerCaptures();
                     e.Handled(true);
-                    DismissPopoverAndOpen(dest);
+                    AfterFrames(1, [dest, site = CurrentSiteTemplate(barEl)] {
+                        if (InNewTabMode()) DismissPopoverAndOpen(dest, site);
+                    });
                 } catch (...) {
                 }
             })),
@@ -970,6 +1912,12 @@ static void HookFloatingCommandBar(const mux::FrameworkElement& layout, const mu
     if (InNewTabMode()) {
         g_newTabLayoutVisible = true;
         t_newTabLayout = winrt::make_weak(layout);
+        t_newTabServed = winrt::make_weak(bar);
+        if (!t_site.box.get())
+            if (auto qbox = FindQueryBoxInBar(bar)) {
+                HookSiteSearch(qbox);
+                RefreshTopSiteRows();  // (a box that opens empty sends no change)
+            }
         if (g_newTabClearOnOpen.load()) {
             if (auto qbox = FindQueryBoxInBar(bar)) {
                 ClearQueryText(qbox);
@@ -988,6 +1936,49 @@ static void HookFloatingCommandBar(const mux::FrameworkElement& layout, const mu
     }
 }
 
+// Reads what the bar needs, off the UI thread (no disk I/O there): the search engine (Preferences JSON, cached
+// 60 s), so Enter needn't, your site shortcuts and your top sites.
+static void ReadForBar() {
+    std::thread([] {
+        HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        try { DiaDefaultSearchTemplate(); } catch (...) {}
+        try { RefreshShortcuts(); } catch (...) {}
+        try { RefreshTopSites(); } catch (...) {}
+        if (SUCCEEDED(co)) CoUninitialize();
+    }).detach();
+}
+
+// The Ctrl+L bar, centered like the new tab's: also called as it moves or grows while open.
+static void HookPageBar(const mux::FrameworkElement& layout, const mux::FrameworkElement& bar) {
+    if (InNewTabMode() || !FloatingNewTabOn() || !ArcWindowsOn() || t_newTabServed.get() == bar) return;
+    if (!g_pageBar.load() || t_page.layout.get() != layout || t_page.bar.get() != bar) {
+        ResetPageBar();
+        EndSiteSearch();  // (Escape leaves the new tab's box and rows behind)
+        HideTopSites();
+        t_page.bar = winrt::make_weak(bar);
+        t_page.layout = winrt::make_weak(layout);
+        t_page.openedAt = NowMs();
+        g_pageBar = true;
+        ReadForBar();
+    }
+    if (t_page.done || t_site.box.get()) return;
+    if (auto qbox = FindQueryBoxInBar(bar)) {
+        HookSiteSearch(qbox);
+        RefreshTopSiteRows();
+    }
+}
+
+// The floating bar, Ctrl+T's or Ctrl+L's, is on screen.
+bool CommandBarShowing() {
+    for (auto h : FindNodes(L"CommandBarContainerRoot")) {
+        auto bar = Obj<mux::FrameworkElement>(h);
+        if (!bar || !bar.IsLoaded() || !ShownOnScreen(bar)) continue;
+        for (mux::DependencyObject d = bar; d; d = muxm::VisualTreeHelper::GetParent(d))
+            if (auto fe = d.try_as<mux::FrameworkElement>(); fe && fe.Name() == L"PopoverLayoutRoot") return true;
+    }
+    return false;
+}
+
 static bool HasVisibleCommandBarPopover() {
     for (auto h : FindNodes(L"PopoverLayoutRoot")) {
         auto l = Obj<mux::FrameworkElement>(h);
@@ -1003,17 +1994,15 @@ static void OpenFloatingNewTab() {
         SendKeys({{VK_ESCAPE, true}, {VK_ESCAPE, false}});
         return;
     }
+    ResetPageBar();
+    EndSiteSearch();
+    HideTopSites();
     g_newTabMode = true;
     g_newTabClearOnOpen = true;
     g_newTabUserArrowed = false;
     g_newTabLayoutVisible = false;
     g_newTabTriggeredAt = NowMs();
-    // Read the search engine now (Preferences JSON, cached 60 s), off the UI thread, so Enter needn't.
-    std::thread([] {
-        HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        try { DiaDefaultSearchTemplate(); } catch (...) {}
-        if (SUCCEEDED(co)) CoUninitialize();
-    }).detach();
+    ReadForBar();
     HookCommandBarPopovers(false);
     OpenCommandBar();
     AfterFrames(1, [] {
@@ -1035,9 +2024,15 @@ static std::atomic<bool> g_newTabKeyPosted{false};
 static std::atomic<bool> g_newTabSubmitPosted{false};
 static std::atomic<bool> g_newTabSwallowedT{false};
 static std::atomic<bool> g_newTabSwallowedEnter{false};
+static std::atomic<bool> g_newTabSwallowedTab{false};
 static DWORD g_newTabKeyThread = 0;
 static constexpr UINT WM_FLOATING_NEW_TAB = WM_APP + 0x574;
 static constexpr UINT WM_FLOATING_NEW_TAB_SUBMIT = WM_APP + 0x575;
+static constexpr UINT WM_FLOATING_NEW_TAB_SITE = WM_APP + 0x576;  // wParam: the key, or 0: top sites read
+
+static void PostTopSitesReady() {
+    if (HWND target = g_newTabKeyWindow.load()) PostMessageW(target, WM_FLOATING_NEW_TAB_SITE, 0, 0);
+}
 
 static LRESULT CALLBACK FloatingNewTabWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_FLOATING_NEW_TAB && wp == 1) {  // Ctrl+W: watch what it closes
@@ -1052,6 +2047,16 @@ static LRESULT CALLBACK FloatingNewTabWindowProc(HWND hwnd, UINT msg, WPARAM wp,
     if (msg == WM_FLOATING_NEW_TAB_SUBMIT) {
         g_newTabSubmitPosted = false;
         try { HandleFloatingNewTabSubmit(); } catch (...) {}
+        return 0;
+    }
+    if (msg == WM_FLOATING_NEW_TAB_SITE) {
+        try {
+            if (wp == 0) RefreshTopSiteRows();
+            else if (wp == VK_UP || wp == VK_DOWN) MoveTopSite(wp == VK_UP ? -1 : 1);
+            else if (wp == VK_BACK) LeaveSiteSearch();
+            else if (!StartSiteSearch()) SendKeys({{VK_TAB, true}, {VK_TAB, false}});
+        } catch (...) {
+        }
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
@@ -1072,6 +2077,43 @@ static LRESULT CALLBACK FloatingNewTabKeyProc(int code, WPARAM wp, LPARAM lp) {
                 if (fgPid == GetCurrentProcessId()) {
                     NoteCloseAsked();
                     if (HWND target = g_newTabKeyWindow.load()) PostMessageW(target, WM_FLOATING_NEW_TAB, 1, 0);
+                }
+            }
+            if (vk == VK_TAB && up && g_newTabSwallowedTab.exchange(false)) return 1;
+            bool barOpen = g_newTabMode.load() ? g_newTabLayoutVisible.load() : g_pageBar.load();
+            if (vk == VK_TAB && down && barOpen &&
+                !((GetAsyncKeyState(VK_CONTROL) | GetAsyncKeyState(VK_SHIFT) | GetAsyncKeyState(VK_MENU) |
+                   GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000)) {
+                DWORD fgPid = 0;
+                GetWindowThreadProcessId(GetForegroundWindow(), &fgPid);
+                HWND target = g_newTabKeyWindow.load();
+                if (fgPid == GetCurrentProcessId() && target && PostMessageW(target, WM_FLOATING_NEW_TAB_SITE, VK_TAB, 0)) {
+                    g_newTabSwallowedTab = true;
+                    return 1;
+                }
+            }
+            if (vk == VK_BACK && down && barOpen && g_siteEmpty.load())
+                if (HWND target = g_newTabKeyWindow.load()) PostMessageW(target, WM_FLOATING_NEW_TAB_SITE, VK_BACK, 0);
+            if ((vk == VK_UP || vk == VK_DOWN) && down && barOpen && g_topSitesShown.load()) {
+                DWORD fgPid = 0;
+                GetWindowThreadProcessId(GetForegroundWindow(), &fgPid);
+                HWND target = g_newTabKeyWindow.load();
+                if (fgPid == GetCurrentProcessId() && target && PostMessageW(target, WM_FLOATING_NEW_TAB_SITE, vk, 0)) {
+                    g_newTabClearOnOpen = false;
+                    return 1;
+                }
+            }
+            // The Ctrl+L bar's Enter is Dia's, but for a picked top site or a site's search.
+            if (vk == VK_RETURN && down && !g_newTabMode.load() && g_pageBar.load() && (g_siteOn.load() || g_topSitePicked.load()) &&
+                !((GetAsyncKeyState(VK_CONTROL) | GetAsyncKeyState(VK_SHIFT) | GetAsyncKeyState(VK_MENU)) & 0x8000)) {
+                DWORD fgPid = 0;
+                GetWindowThreadProcessId(GetForegroundWindow(), &fgPid);
+                HWND target = g_newTabKeyWindow.load();
+                if (fgPid == GetCurrentProcessId() && target) {
+                    g_newTabSwallowedEnter = true;
+                    if (!g_newTabSubmitPosted.exchange(true))
+                        if (!PostMessageW(target, WM_FLOATING_NEW_TAB_SUBMIT, 0, 0)) g_newTabSubmitPosted = false;
+                    return 1;
                 }
             }
             if (vk == 'T') {
@@ -1140,6 +2182,7 @@ static LRESULT CALLBACK FloatingNewTabKeyProc(int code, WPARAM wp, LPARAM lp) {
 void UpdateFloatingNewTabHook() {
     bool on = FloatingNewTabOn();
     if (!on && g_newTabMode.load()) ResetNewTabMode();
+    if (!on) ResetPageBar();
     if (!g_newTabKeyThread) {
         if (!on) return;
         WNDCLASSW wc{};
@@ -1169,6 +2212,7 @@ void UpdateFloatingNewTabHook() {
         g_newTabSubmitPosted = false;
         g_newTabSwallowedT = false;
         g_newTabSwallowedEnter = false;
+        g_newTabSwallowedTab = false;
         Log("floating new tab: Ctrl+T hook off");
     }
 }
@@ -1246,6 +2290,7 @@ struct DressedBar {
     winrt::weak_ref<mux::FrameworkElement> bar, area, icon, text;
     winrt::weak_ref<mux::FrameworkElement> button;  // the send button, while it's kept unseen
     winrt::weak_ref<muxc::Control> box;
+    winrt::weak_ref<muxc::Grid> shadow;  // ours, behind the card
     double areaMin = 0, fontSize = 0;
     mux::Thickness iconMargin{}, textMargin{};
     double opacity = 1;
@@ -1268,6 +2313,12 @@ static void ShowDressedBar() {
     if (auto bar = t_dressed.bar.get()) bar.Opacity(t_dressed.opacity);
 }
 
+static unsigned HideDressedBar() {
+    if (auto bar = t_dressed.bar.get()) t_dressed.hidden = true, bar.Opacity(0);
+    return t_dressed.id;
+}
+static bool DressedBarIs(unsigned id) { return t_dressed.id == id && t_dressed.bar.get(); }
+
 static void ShowSendButton() {
     if (auto e = t_dressed.button.get()) e.ClearValue(mux::UIElement::OpacityProperty());
     t_dressed.button = nullptr;
@@ -1288,9 +2339,53 @@ static void SettleSendButton(unsigned id, int frame) {
     });
 }
 
+// A deep, soft shadow under the floating bar, as Arc's had: it stands out from the page without dimming it.
+// Drawn the way Dia draws the fainter ones of its New Tab box: composition shadows on an element of their own
+// in the bar's grid, under the card (the card has ZIndex 1 and is opaque). It fades and moves with the bar.
+static muxc::Grid AddBarShadow(const mux::FrameworkElement& bar) {
+    auto grid = bar.try_as<muxc::Grid>();
+    auto card = FindByName(bar, L"CommandBarCard").try_as<mux::FrameworkElement>();
+    if (!grid || !card || muxm::VisualTreeHelper::GetParent(card) != bar || muxc::Canvas::GetZIndex(card) < 1) return nullptr;
+    muxc::Grid host;
+    host.IsHitTestVisible(false);
+    muxc::Grid::SetRow(host, muxc::Grid::GetRow(card));
+    muxc::Grid::SetColumn(host, muxc::Grid::GetColumn(card));
+    auto compositor = mux::Hosting::ElementCompositionPreview::GetElementVisual(host).Compositor();
+    auto layers = compositor.CreateContainerVisual();
+    struct Layer { float blur, down, opacity; };
+    for (auto l : {Layer{120, 16, 0.55f}, Layer{32, 5, 0.18f}}) {  // the wide one, and one that grounds the edge
+        auto shadow = compositor.CreateDropShadow();
+        shadow.BlurRadius(l.blur);
+        shadow.Offset({0, l.down, 0});
+        shadow.Color({0xFF, 0, 0, 0});
+        shadow.Opacity(l.opacity);
+        auto visual = compositor.CreateSpriteVisual();
+        visual.Shadow(shadow);
+        layers.Children().InsertAtTop(visual);
+    }
+    mux::Hosting::ElementCompositionPreview::SetElementChildVisual(host, layers);
+    host.SizeChanged([layers](auto&&, mux::SizeChangedEventArgs const& e) {  // (grows with the suggestions)
+        winrt::Windows::Foundation::Numerics::float2 size{e.NewSize().Width, e.NewSize().Height};
+        for (auto const& v : layers.Children()) v.Size(size);
+    });
+    grid.Children().Append(host);
+    return host;
+}
+
+static void RemoveBarShadow(const muxc::Grid& host) {
+    if (!host) return;
+    auto grid = muxm::VisualTreeHelper::GetParent(host).try_as<muxc::Panel>();
+    uint32_t i;
+    if (grid && grid.Children().IndexOf(host, i)) grid.Children().RemoveAt(i);
+}
+
 static void UndressBar() {
     ShowDressedBar();
     ShowSendButton();
+    try {
+        RemoveBarShadow(t_dressed.shadow.get());
+    } catch (...) {
+    }
     if (auto e = t_dressed.area.get()) e.MinHeight(t_dressed.areaMin);
     if (auto e = t_dressed.icon.get()) e.Margin(t_dressed.iconMargin);
     if (auto e = t_dressed.text.get()) e.Margin(t_dressed.textMargin);
@@ -1376,6 +2471,12 @@ static void DressFloatingBar(const mux::FrameworkElement& bar, bool on) {
     icon.Margin(Shifted(d.iconMargin, 2.4, 4));
     text.Margin(Shifted(d.textMargin, t_textShiftX, t_textShiftY));
     box.FontSize(std::round(d.fontSize * 106.3 / 93.55));  // the same words' width in the box and in the bar
+    try {
+        if (auto shadow = AddBarShadow(bar)) d.shadow = winrt::make_weak(shadow);
+        else Log("floating bar: no shadow (not the layout we know)");
+    } catch (...) {
+        Log("floating bar: shadow failed");
+    }
     if (!InNewTabMode()) return;  // keeps its address: nothing to wait for
     d.hidden = true;
     bar.Opacity(0);
@@ -1561,16 +2662,39 @@ std::wstring ActiveTabTitle(const mux::XamlRoot& root) {
     return colon == std::wstring::npos ? name : name.substr(colon + 2);
 }
 
-static int DockedTabs(const mux::XamlRoot& root) {
-    int n = 0;
+// The tabs pinned as icons above the tab lists, in all spaces.
+static std::vector<muxc::UserControl> AllDockTiles(const mux::XamlRoot& root) {
+    std::vector<muxc::UserControl> out;
     for (auto h : FindNodes(L"DockHost")) {
         auto dock = Obj<muxc::Panel>(h);
         if (!dock || dock.XamlRoot() != root) continue;
         for (auto const& c : dock.Children())
             if (auto canvas = c.try_as<muxc::Canvas>())
-                for (auto const& tile : canvas.Children()) n += tile.try_as<muxc::UserControl>() ? 1 : 0;
+                for (auto const& el : canvas.Children())
+                    if (auto tile = el.try_as<muxc::UserControl>()) out.push_back(tile);
     }
-    return n;
+    return out;
+}
+
+static int DockedTabs(const mux::XamlRoot& root) { return (int)AllDockTiles(root).size(); }
+
+// In the space on screen: the other spaces' lists lie beside it, out of view.
+static bool InSidebarView(const mux::FrameworkElement& el) {
+    if (!el.XamlRoot() || !ShownOnScreen(el) || el.ActualHeight() <= 0) return false;
+    double x = el.TransformToVisual(nullptr).TransformPoint({(float)(el.ActualWidth() / 2), 0}).X;
+    bool inView = x > 0 && x < el.XamlRoot().Size().Width;
+    for (mux::DependencyObject d = el; d && inView; d = muxm::VisualTreeHelper::GetParent(d))
+        if (auto sv = d.try_as<muxc::ScrollViewer>()) {
+            double left = sv.TransformToVisual(nullptr).TransformPoint({0, 0}).X;
+            inView = x > left && x < left + sv.ActualWidth();
+        }
+    return inView;
+}
+
+static std::vector<muxc::UserControl> DockTiles(const mux::XamlRoot& root) {
+    auto tiles = AllDockTiles(root);
+    tiles.erase(std::remove_if(tiles.begin(), tiles.end(), [](auto& t) { return !InSidebarView(t); }), tiles.end());
+    return tiles;
 }
 
 static int TabsTitled(const mux::XamlRoot& root, const std::wstring& title) {
@@ -1581,6 +2705,33 @@ static int TabsTitled(const mux::XamlRoot& root, const std::wstring& title) {
 }
 
 static void HookTabCloses(const mux::XamlRoot& root);
+static void ReadLastTabRows();
+
+// The row of an open tab in the space on screen; null when there's none, or the sidebar is away.
+static muxc::UserControl OpenTabTitled(const mux::XamlRoot& root, const std::wstring& title) {
+    if (!root || title.empty()) return nullptr;
+    ReadLastTabRows();
+    for (auto& r : t_lastTabRows) {
+        auto row = r.row.get();
+        if (!row || !row.IsLoaded() || row.XamlRoot() != root) continue;
+        if (newtab::PlainTitle(TabRowTitle(row)) == title && InSidebarView(row)) return row;
+    }
+    return nullptr;
+}
+
+static void SwitchToTab(const mux::XamlRoot& root, const std::wstring& title) {
+    auto row = OpenTabTitled(root, title);
+    if (!row) return Log("top sites: the tab is gone");
+    if (TabRowSelected(row)) return;  // it's the one you're on
+    if (Media_TapTab(winrt::get_abi(row))) return;
+    mux::BringIntoViewOptions opts;
+    opts.AnimationDesired(false);
+    row.StartBringIntoView(opts);
+    AfterFrames(4, [weak = winrt::make_weak(row)] {
+        if (auto r = weak.get(); r && !Media_TapTab(winrt::get_abi(r))) Log("top sites: couldn't reach the tab");
+    });
+}
+
 static void ReadLastTabRows() {
     static thread_local unsigned long long t_rev = ~0ull;
     unsigned long long rev = Engine_TreeRevision();

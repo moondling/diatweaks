@@ -16,7 +16,7 @@ A minimal, personal stripped-down fork of [WinDiaTweaks](https://github.com/ziod
   - **Downloads folder button**
 - **Page**
   - **Still New Tab background**
-  - **Floating New Tab** (off by default) — `Ctrl+T` opens a floating address box over the current page instead of a blank tab. Type a URL or search and press `Enter`; the tab opens instantly through Dia's own launch path, without the white flash of Dia's new tab page. Closing your last unpinned tab opens Dia's normal New Tab instead of jumping to a pinned tab.
+  - **Floating New Tab** (off by default) — `Ctrl+T` opens a floating address box over the current page instead of a blank tab. Type a URL or search and press `Enter`; the tab opens instantly through Dia's own launch path, without the white flash of Dia's new tab page. Type a site's name (`gpt`, `youtube`) and press `Tab` to search there, as in Arc; your own site shortcuts from Dia's settings work too. **Top and recent sites** (a switch of its own, off by default) lists the sites you visit most and your latest pages until you type (also on `Ctrl+L` with the Arc URL bar for Windows); the × on a row hides that site; they're read from Dia's history on your PC and never leave it. Closing your last unpinned tab opens Dia's normal New Tab instead of jumping to a pinned tab.
 - **Sidebar & Tab Bar**
   - **Chat icon on tabs with Chat open** — shows a subtle chat icon on sidebar tabs that have the Chat panel open.
 - **Media Controls**

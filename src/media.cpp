@@ -1312,7 +1312,7 @@ bool TouchTap(POINT at, HWND target) {
 }
 
 // Taps Dia's row for the tab. False if the row isn't on screen yet (it's being scrolled into view).
-bool TapRow(Host& h, const mux::FrameworkElement& row) {
+bool TapRow(const mux::FrameworkElement& row) {
     if (!row || !row.XamlRoot() || row.ActualHeight() <= 0) return false;
     HWND top = Ui_TopWindowFor(row.XamlRoot());
     if (!top) return Log("media: no window for the tab"), true;
@@ -1331,8 +1331,11 @@ bool TapRow(Host& h, const mux::FrameworkElement& row) {
     ClientToScreen(top, &at);
     // The cards may lie over the row (an open player covers the bottom of the list): the tap goes through
     // them for a moment.
-    h.stack.IsHitTestVisible(false);
-    h.tapThroughUntil = GetTickCount64() + 400;
+    for (auto& [k, h] : t_hosts) {
+        if (!h || !h->stack || h->stack.XamlRoot() != row.XamlRoot()) continue;
+        h->stack.IsHitTestVisible(false);
+        h->tapThroughUntil = GetTickCount64() + 400;
+    }
     return TouchTap(at, top);
 }
 
@@ -1342,7 +1345,7 @@ void GoToTab(Card& c) {
     if (!row || !row.XamlRoot()) return;
     c.hideUntil = GetTickCount64() + 1500;
     Leave(c);
-    if (TapRow(*c.host, row)) return;
+    if (TapRow(row)) return;
     mux::BringIntoViewOptions opts;
     opts.AnimationDesired(false);
     row.StartBringIntoView(opts);
@@ -2160,13 +2163,19 @@ void UpdateHost(Host& h, const muxc::Grid& paging, const Smtc& now_, bool pip, C
 
 }  // namespace
 
+bool Media_TapTab(void* row) {
+    wf::IInspectable el{nullptr};
+    winrt::copy_from_abi(el, row);
+    return TapRow(el.try_as<mux::FrameworkElement>());
+}
+
 void Media_Tick() {
     static thread_local int tick = 0;
     tick++;
     if (t_goTo.tries > 0) {
         auto row = t_goTo.row.get();
         auto host = t_goTo.host.lock();
-        if (!host || !host->active || !row || TapRow(*host, row) || --t_goTo.tries == 0)
+        if (!host || !host->active || !row || TapRow(row) || --t_goTo.tries == 0)
             t_goTo.tries = 0, t_goTo.row = nullptr, t_goTo.host.reset();
     }
     bool on = Engine_TweakOn(L"mediaControls");
