@@ -1123,6 +1123,18 @@ struct SiteSearch {
     winrt::weak_ref<mux::FrameworkElement> suggestions, bar;
     int64_t suggestionsToken = 0;
     mux::VerticalAlignment barAlign = mux::VerticalAlignment::Stretch;
+    // Nor is the address Dia fills in after what you type ("red" + "dit.com"): taken out again while on.
+    std::wstring text;      // the box's text as last seen, and since when
+    double textAt = -1e9;
+    std::wstring filled;    // the last text with something filled in
+    std::wstring typed;     // what it was last taken out after, and how often in a row
+    int stripped = 0;
+    bool stripping = false;
+    std::wstring clean;     // the box's text without it
+    unsigned masked = 0;    // it's kept out of sight until it's gone (counted up)
+    winrt::weak_ref<mux::FrameworkElement> icon, image;  // Dia's, which would follow what's filled in, and ours over it
+    double iconOpacity = 1;
+    muxc::Border iconOver{nullptr};
 };
 static thread_local SiteSearch t_site;
 static thread_local std::vector<winrt::weak_ref<muxc::RichEditBox>> t_siteBoxes;
@@ -1145,7 +1157,17 @@ static void EndSiteSearch() {
             }
             if (auto b = s.bar.get()) b.VerticalAlignment(s.barAlign);
             if (auto h = s.host.get()) h.Margin(s.hostMargin);
-            if (auto b = s.box.get()) b.PlaceholderText(s.placeholder);
+            if (auto b = s.box.get()) {
+                b.PlaceholderText(s.placeholder);
+                if (s.masked) b.Clip(nullptr);
+            }
+            if (auto i = s.icon.get()) i.Opacity(s.iconOpacity);
+            if (auto i = s.image.get()) i.Opacity(s.iconOpacity);
+            if (s.iconOver) {
+                auto parent = muxm::VisualTreeHelper::GetParent(s.iconOver).try_as<muxc::Panel>();
+                uint32_t at;
+                if (parent && parent.Children().IndexOf(s.iconOver, at)) parent.Children().RemoveAt(at);
+            }
         }
         if (s.hint) {
             auto parent = muxm::VisualTreeHelper::GetParent(s.hint).try_as<muxc::Panel>();
@@ -1163,6 +1185,85 @@ static std::wstring TypedPart(const muxc::RichEditBox& box) {
     int from = (std::min)(sel.StartPosition(), sel.EndPosition()), to = (std::max)(sel.StartPosition(), sel.EndPosition());
     if (from > 0 && to > from && from < (int)text.size() && to >= (int)newtab::Trim(text).size()) text.resize(from);
     return text;
+}
+
+static double BoxTextLeft(const muxc::RichEditBox& box);
+static std::wstring NoLineEnd(std::wstring s) {
+    while (!s.empty() && (s.back() == L'\r' || s.back() == L'\n')) s.pop_back();
+    return s;
+}
+
+static void Unmask(const muxc::RichEditBox& box) {
+    if (!t_site.masked) return;
+    t_site.masked = 0;
+    box.Clip(nullptr);
+}
+
+// The text has changed and isn't drawn yet. What Dia fills in is gone a moment later, but would flash with each
+// letter: only what was there before is shown until then.
+static void MaskFilledIn(const muxc::RichEditBox& box) {
+    if (!t_site.on || t_site.box.get() != box) return;
+    std::wstring text = NoLineEnd(ReadQueryText(box));
+    auto& clean = t_site.clean;
+    bool filled = !clean.empty() && text.size() >= clean.size() + 2 &&
+                  _wcsnicmp(text.c_str(), clean.c_str(), clean.size()) == 0 && t_site.stripped <= 3;
+    if (!filled) {
+        clean = text;
+        return Unmask(box);
+    }
+    muxc::TextBlock words;
+    words.FontFamily(box.FontFamily());
+    words.FontSize(box.FontSize());
+    words.FontWeight(box.FontWeight());
+    words.Text(clean);
+    words.Measure({100000, 1000});
+    double right = BoxTextLeft(box) + words.DesiredSize().Width + 1;
+    if (right > box.ActualWidth()) return;  // (scrolled along)
+    muxm::RectangleGeometry shown;
+    shown.Rect({-20, -20, (float)(right + 20), (float)(box.ActualHeight() + 40)});
+    box.Clip(shown);
+    static thread_local unsigned count = 0;
+    if (!++count) count = 1;
+    t_site.masked = count;
+    AfterFrames(20, [id = count, weak = winrt::make_weak(box)] {  // (whatever happens, not for long)
+        if (auto b = weak.get(); b && t_site.masked == id) Unmask(b);
+    });
+}
+
+static void StripFilledIn(const muxc::RichEditBox& box) {
+    if (t_site.stripping) return;
+    std::wstring text = ReadQueryText(box);
+    double now = NowMs();
+    if (text != t_site.text) t_site.text = text, t_site.textAt = now;
+    std::wstring typed = TypedPart(box);
+    // (Selected by you, the text was there already.)
+    if (typed.size() >= text.size()) {  // nothing filled in (pasted, say)
+        t_site.clean = NoLineEnd(text);
+        return Unmask(box);
+    }
+    if (now - t_site.textAt > 150) return;
+    t_site.filled = text;
+    if (typed != t_site.typed) t_site.typed = typed, t_site.stripped = 0;
+    if (++t_site.stripped > 3) return Unmask(box);  // (Dia insists: no tug of war)
+    // Deleted as you would, so that Dia doesn't fill it in again; it does when the text is changed behind its back.
+    bool held = (GetAsyncKeyState(VK_SHIFT) | GetAsyncKeyState(VK_CONTROL) | GetAsyncKeyState(VK_MENU)) & 0x8000;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    if (!held && t_site.stripped < 3 && pid == GetCurrentProcessId()) return SendKeys({{VK_DELETE, true}, {VK_DELETE, false}});
+    t_site.stripping = true;
+    try {
+        box.Document().Selection().SetText(winrt::Microsoft::UI::Text::TextSetOptions::None, L"");
+    } catch (...) {
+    }
+    t_site.stripping = false;
+    t_site.text = ReadQueryText(box);
+    t_site.textAt = NowMs();
+}
+
+// What to search the site for.
+static std::wstring SiteQuery(const muxc::RichEditBox& box) {
+    std::wstring text = ReadQueryText(box);
+    return newtab::Trim(!text.empty() && text == t_site.filled ? TypedPart(box) : text);
 }
 
 static bool MakeSiteHint(const muxc::RichEditBox& box) {
@@ -1212,6 +1313,7 @@ static void RefreshSiteSearch() {
     auto box = t_site.box.get();
     if (!box || !BarOpen()) return;
     if (t_site.on) {
+        StripFilledIn(box);
         g_siteEmpty = newtab::Trim(ReadQueryText(box)).empty();
         return;
     }
@@ -1677,6 +1779,12 @@ static void HookSiteSearch(const mux::FrameworkElement& qbox) {
         } catch (...) {
         }
     };
+    box.TextChanging([](muxc::RichEditBox const& b, auto&&) {
+        try {
+            MaskFilledIn(b);
+        } catch (...) {
+        }
+    });
     box.TextChanged(changed);
     box.SelectionChanged(changed);  // (Dia selects what it filled in after it sets the text)
 }
@@ -1714,6 +1822,30 @@ static bool StartSiteSearch() {
         }
         top = fe;
         if (fe.Name() == L"CommandBarContainerRoot") break;
+    }
+    auto icon = FindByName(top, L"QueryIcon").try_as<mux::FrameworkElement>();
+    if (auto parent = icon ? muxm::VisualTreeHelper::GetParent(icon).try_as<muxc::Grid>() : nullptr) {
+        muxc::FontIcon glass;
+        glass.Glyph(L"\uE721");
+        glass.FontSize(16);
+        glass.Foreground(box.Foreground());
+        glass.Opacity(0.7);
+        muxc::Border over;
+        over.Child(glass);
+        over.Width(16);
+        over.Height(16);
+        over.Margin(icon.Margin());
+        over.HorizontalAlignment(icon.HorizontalAlignment());
+        over.VerticalAlignment(icon.VerticalAlignment());
+        over.IsHitTestVisible(false);
+        muxc::Grid::SetRow(over, muxc::Grid::GetRow(icon));
+        muxc::Grid::SetColumn(over, muxc::Grid::GetColumn(icon));
+        parent.Children().Append(over);
+        s.iconOver = over;
+        s.icon = winrt::make_weak(icon);
+        s.iconOpacity = icon.Opacity();
+        icon.Opacity(0);
+        if (auto image = FindByName(top, L"QueryIconImage")) s.image = winrt::make_weak(image), image.Opacity(0);
     }
     if (auto button = FindByName(top, L"SubmitButtonText").try_as<muxc::TextBlock>()) {
         s.button = winrt::make_weak(button);
@@ -1782,7 +1914,7 @@ static void HandleFloatingNewTabSubmit() {
     if (!InNewTabMode() && g_pageBar.load() && t_site.box.get()) {  // Ctrl+L: a site's search or a picked row
         if (t_rows.selected >= 0) return OpenTopSite(t_rows.selected);
         if (t_site.on) {
-            std::wstring text = newtab::Trim(ReadQueryText(t_site.box.get()));
+            std::wstring text = SiteQuery(t_site.box.get());
             return OpenInThisTab(text.empty() ? newtab::SiteHome(t_site.site.url) : newtab::FormatSearchUrl(t_site.site.url, text));
         }
         return SendKeys({{VK_RETURN, true}, {VK_RETURN, false}});
@@ -1822,6 +1954,7 @@ static void HandleFloatingNewTabSubmit() {
     if (auto qbox = FindQueryBoxInBar(bar)) dest = newtab::Trim(ReadQueryText(qbox));
     if (t_site.on) {
         std::wstring site = t_site.site.url;
+        if (auto box = t_site.box.get()) dest = SiteQuery(box);
         if (dest.empty()) return DismissPopoverAndOpen(newtab::SiteHome(site));
         return DismissPopoverAndOpen(dest, site, true);
     }
@@ -2292,16 +2425,19 @@ struct DressedBar {
     winrt::weak_ref<muxc::Control> box;
     winrt::weak_ref<muxc::Grid> shadow;  // ours, behind the card
     double areaMin = 0, fontSize = 0;
-    mux::Thickness iconMargin{}, textMargin{};
+    winrt::weak_ref<mux::FrameworkElement> image;  // a site's icon, which takes the icon's place
+    winrt::weak_ref<mux::FrameworkElement> clear;  // the x that empties the box
+    mux::Thickness iconMargin{}, imageMargin{}, textMargin{}, clearMargin{};
     double opacity = 1;
     bool hidden = false;
-    int nudges = 0;
+    double lastX = 1e9, lastY = 1e9;  // where the text was a frame ago
+    std::vector<std::pair<winrt::weak_ref<mux::FrameworkElement>, mux::VerticalAlignment>> pinned;
     unsigned id = 0;
 };
 static thread_local DressedBar t_dressed;
-// How far Dia's text is moved. Measured on the empty box's hint; a bar opened with an address in it shows none,
-// so it takes the last measured (until then: worked out from the two layouts).
-static thread_local double t_textShiftX = -0.8, t_textShiftY = 5.6;
+// How far Dia's icons, text and clear button are moved, to sit where the New Tab box has them, level. Fixed: measured as the bar opens
+// they'd depend on how far Dia is with settling it.
+static const double kIconShiftX = 2.4, kIconShiftY = 4, kTextShiftX = -0.8, kTextShiftY = 4.8, kClearShiftY = 2.4;
 
 static mux::Thickness Shifted(mux::Thickness m, double dx, double dy) {
     return {m.Left + dx, m.Top + dy, m.Right, m.Bottom - dy};  // (the row's height stays as it is)
@@ -2388,37 +2524,35 @@ static void UndressBar() {
     }
     if (auto e = t_dressed.area.get()) e.MinHeight(t_dressed.areaMin);
     if (auto e = t_dressed.icon.get()) e.Margin(t_dressed.iconMargin);
+    if (auto e = t_dressed.image.get()) e.Margin(t_dressed.imageMargin);
     if (auto e = t_dressed.text.get()) e.Margin(t_dressed.textMargin);
+    if (auto e = t_dressed.clear.get()) e.Margin(t_dressed.clearMargin);
+    for (auto& [w, align] : t_dressed.pinned)
+        if (auto e = w.get()) e.VerticalAlignment(align);
     if (auto e = t_dressed.box.get()) e.FontSize(t_dressed.fontSize);
     unsigned id = t_dressed.id;
     t_dressed = {};
     t_dressed.id = id + 1;
 }
 
-// Moves the icon and the text to where the box has them. True once they're there.
-static bool AlignDressedBar() {
+// True once the bar can be seen: the text stays where it is and, for a new tab, the address is gone.
+static bool DressedBarSettled() {
     auto bar = t_dressed.bar.get();
     auto box = t_dressed.box.get();
-    auto hint = box ? FindByName(box, L"PlaceholderTextContentPresenter").try_as<muxc::TextBlock>() : nullptr;
-    if (!hint || hint.Visibility() != mux::Visibility::Visible || hint.ActualWidth() < 1) return false;
-    bool there = true, mayMove = t_dressed.nudges++ < 40;
-    auto nudge = [&](const mux::FrameworkElement& what, const mux::FrameworkElement& seen, double x, double y) {
-        if (!what || !seen) return;
-        auto at = seen.TransformToVisual(bar).TransformPoint({0, 0});
-        double dx = x - at.X, dy = y - at.Y;
-        if (std::abs(dx) < 0.5 && std::abs(dy) < 0.5) return;
-        if (std::abs(dx) > 24 || std::abs(dy) > 24) return;  // not the layout we know: leave it
-        if (mayMove) what.Margin(Shifted(what.Margin(), dx, dy));
-        there = false;
-    };
-    auto icon = t_dressed.icon.get();
-    nudge(icon, icon, 20, 20);
-    nudge(t_dressed.text.get(), hint, kBoxTextX, kBoxBaseline - hint.BaselineOffset());
-    if (auto text = t_dressed.text.get(); there && text) {
-        t_textShiftX = text.Margin().Left - t_dressed.textMargin.Left;
-        t_textShiftY = text.Margin().Top - t_dressed.textMargin.Top;
-    }
-    return there;
+    if (!box) return false;
+    auto at = box.TransformToVisual(bar).TransformPoint({0, 0});
+    bool still = std::abs(at.X - t_dressed.lastX) < 0.3 && std::abs(at.Y - t_dressed.lastY) < 0.3;
+    t_dressed.lastX = at.X, t_dressed.lastY = at.Y;
+    if (!InNewTabMode()) return still;
+    auto hint = FindByName(box, L"PlaceholderTextContentPresenter").try_as<muxc::TextBlock>();
+    return still && hint && hint.Visibility() == mux::Visibility::Visible && hint.ActualWidth() >= 1;
+}
+
+// Where the text starts in the box, as the bar was aligned.
+static double BoxTextLeft(const muxc::RichEditBox& box) {
+    auto bar = t_dressed.bar.get();
+    if (!bar) return 1e6;
+    return kBoxTextX - box.TransformToVisual(bar).TransformPoint({0, 0}).X;
 }
 
 static void SettleDressedBar(unsigned id, int frame) {
@@ -2427,18 +2561,18 @@ static void SettleDressedBar(unsigned id, int frame) {
         auto bar = t_dressed.bar.get();
         bool ready = false;
         try {
-            ready = bar && bar.IsLoaded() && AlignDressedBar();
+            ready = bar && bar.IsLoaded() && DressedBarSettled();
         } catch (...) {
         }
         if (!ready && frame < 10) return SettleDressedBar(id, frame + 1);
-        if (auto button = bar && !SendButtonPlain(bar) ? FindByName(bar, L"SubmitButton") : nullptr) {
+        if (auto button = bar && InNewTabMode() && !SendButtonPlain(bar) ? FindByName(bar, L"SubmitButton") : nullptr) {
             t_dressed.button = winrt::make_weak(button);
             button.Opacity(0);
             SettleSendButton(id, 1);
         }
         ShowDressedBar();
-        Log("floating bar: shown after %d frames (%s), text moved %.1f,%.1f, %.0f high", frame, ready ? "in place" : "gave up waiting",
-            t_textShiftX, t_textShiftY, bar ? bar.ActualHeight() : 0.0);
+        Log("floating bar: shown after %d frames (%s), %.0f high", frame, ready ? "in place" : "gave up waiting",
+            bar ? bar.ActualHeight() : 0.0);
     });
 }
 
@@ -2463,13 +2597,29 @@ static void DressFloatingBar(const mux::FrameworkElement& bar, bool on) {
     d.box = winrt::make_weak(box);
     d.areaMin = area.MinHeight();
     d.iconMargin = icon.Margin();
+    if (auto image = FindByName(bar, L"QueryIconImage")) {
+        d.image = winrt::make_weak(image);
+        d.imageMargin = image.Margin();
+        image.Margin(Shifted(d.imageMargin, kIconShiftX, kIconShiftY));
+    }
+    if (auto clear = FindByName(bar, L"QueryClearButton")) {
+        d.clear = winrt::make_weak(clear);
+        d.clearMargin = clear.Margin();
+        clear.Margin(Shifted(d.clearMargin, 0, kClearShiftY));
+    }
     d.textMargin = text.Margin();
     d.fontSize = box.FontSize();
     d.opacity = bar.Opacity();
     d.id++;
     area.MinHeight(48);
-    icon.Margin(Shifted(d.iconMargin, 2.4, 4));
-    text.Margin(Shifted(d.textMargin, t_textShiftX, t_textShiftY));
+    icon.Margin(Shifted(d.iconMargin, kIconShiftX, kIconShiftY));
+    text.Margin(Shifted(d.textMargin, kTextShiftX, kTextShiftY));
+    // Dia grows the text field to the row's height over some 75 ms. In the middle of the row the text would slide
+    // up meanwhile: from the top down, it's in place from the start.
+    for (auto const& e : {text, host, box.as<mux::FrameworkElement>()}) {
+        d.pinned.push_back({winrt::make_weak(e), e.VerticalAlignment()});
+        e.VerticalAlignment(mux::VerticalAlignment::Top);
+    }
     box.FontSize(std::round(d.fontSize * 106.3 / 93.55));  // the same words' width in the box and in the bar
     try {
         if (auto shadow = AddBarShadow(bar)) d.shadow = winrt::make_weak(shadow);
@@ -2477,7 +2627,6 @@ static void DressFloatingBar(const mux::FrameworkElement& bar, bool on) {
     } catch (...) {
         Log("floating bar: shadow failed");
     }
-    if (!InNewTabMode()) return;  // keeps its address: nothing to wait for
     d.hidden = true;
     bar.Opacity(0);
     SettleDressedBar(d.id, 1);
