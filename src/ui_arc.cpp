@@ -1344,6 +1344,11 @@ static void LayoutArcWin(ArcWinBar& b) {
     // Whole pixels: a fractional site width (57.06 px) let the pill and the room the buttons leave for it
     // round to different pixels, 1 px off on one side.
     double w = textW <= room ? std::ceil(textW) : std::floor(room);
+    // The measured width is rounded together with the margin, which is where the text sits: moved by a pixel, the
+    // same text can measure a pixel wider or narrower, which moves it back, on every pass (it twitched). The wider
+    // one is kept for as long as the text is the same.
+    if (label.Text() == b.widthText && w < b.width && b.width - w < 2 && b.width <= room) w = b.width;
+    b.widthText = label.Text(), b.width = w;
     double group = leftW + w + 2 * pad + rightW;
     double mid = barW / 2;
     if (TitleBarMoveOn()) {

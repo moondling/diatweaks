@@ -1400,17 +1400,22 @@ void UpdateTabChatIndicators() {
             chatOpenRoots.insert(winrt::get_abi(panel.XamlRoot()));
     }
     auto fg = SidebarTextBrush();
-    std::function<void(const mux::DependencyObject&, bool)> walkTabs = [&](const mux::DependencyObject& d, bool rootHasChat) {
+    std::vector<muxc::UserControl> shown;  // the window's tab rows on screen
+    std::function<void(const mux::DependencyObject&)> collect = [&](const mux::DependencyObject& d) {
+        if (!d) return;
+        if (auto uc = d.try_as<muxc::UserControl>())
+            if (auto g = uc.Content().try_as<muxc::Grid>(); g && g.ColumnDefinitions().Size() == 5) {
+                if (ShownOnScreen(uc)) shown.push_back(uc);
+                return;
+            }
+        int cnt = muxm::VisualTreeHelper::GetChildrenCount(d);
+        for (int i = 0; i < cnt; i++) collect(muxm::VisualTreeHelper::GetChild(d, i));
+    };
+    std::function<void(const mux::DependencyObject&)> walkTabs = [&](const mux::DependencyObject& d) {
         if (!d) return;
         if (auto uc = d.try_as<muxc::UserControl>()) {
             if (auto g = uc.Content().try_as<muxc::Grid>(); g && g.ColumnDefinitions().Size() == 5) {
-                bool active = false;
-                if (auto b = uc.Background().try_as<muxm::SolidColorBrush>()) active = b.Color().A == 255;
                 void* id = winrt::get_abi(uc);
-                if (active && ShownOnScreen(uc)) {
-                    if (rootHasChat) t_chatTabRows[id] = winrt::make_weak(uc);
-                    else t_chatTabRows.erase(id);
-                }
                 bool hasChat = t_chatTabRows.count(id) != 0;
                 muxc::FontIcon icon{nullptr};
                 for (auto const& c : g.Children())
@@ -1453,12 +1458,24 @@ void UpdateTabChatIndicators() {
             }
         }
         int cnt = muxm::VisualTreeHelper::GetChildrenCount(d);
-        for (int i = 0; i < cnt; i++) walkTabs(muxm::VisualTreeHelper::GetChild(d, i), rootHasChat);
+        for (int i = 0; i < cnt; i++) walkTabs(muxm::VisualTreeHelper::GetChild(d, i));
     };
     for (auto h : FindNodes(L"SpacePagingRoot")) {
         auto rootEl = Obj<mux::FrameworkElement>(h);
         if (!rootEl || !rootEl.XamlRoot() || !ShownOnScreen(rootEl)) continue;
-        bool rootHasChat = chatOpenRoots.count(winrt::get_abi(rootEl.XamlRoot())) != 0;
-        walkTabs(rootEl, rootHasChat);
+        void* window = winrt::get_abi(rootEl.XamlRoot());
+        bool chat = chatOpenRoots.count(window) != 0;
+        shown.clear();
+        collect(rootEl);
+        // As you switch tabs, the window's title and its Chat panel don't change at once: only what holds for two
+        // passes counts.
+        static thread_local std::map<void*, std::pair<void*, bool>> last;
+        auto row = CurrentTabRow(shown, rootEl.XamlRoot());
+        std::pair<void*, bool> now{row ? winrt::get_abi(row) : nullptr, chat};
+        if (std::exchange(last[window], now) == now && row) {
+            if (chat) t_chatTabRows[now.first] = winrt::make_weak(row);
+            else t_chatTabRows.erase(now.first);
+        }
+        walkTabs(rootEl);
     }
 }

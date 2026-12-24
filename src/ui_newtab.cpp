@@ -537,8 +537,7 @@ void ScheduleNewTabEffect() {
 // ---------------------------------------------------------------- Floating New Tab (Ctrl+T / + New tab overlay)
 // Ctrl+T and sidebar "+ New tab" open Dia's native centered Ctrl+L overlay URL box over the current tab
 // (never visiting the New Tab page), clear the pre-filled current URL, and on submit open the resolved URL
-// or search query directly in a new foreground tab through Dia's own launch handler (the path external links
-// take, see RedirectLaunchToSelf), never showing the New Tab page or its white flash.
+// or search query directly in a new foreground tab (see RedirectLaunchToSelf), never showing the New Tab page.
 
 bool FloatingNewTabOn() { return Engine_TweakOn(L"floatingNewTab") && !Engine_Disabled(); }
 
@@ -573,6 +572,7 @@ struct PageBar {
     std::wstring address;  // what it opened with
     bool changed = false;  // something else was typed since
     bool done = false;     // something was picked: on its way out
+    bool start = false;    // the New Tab page's own box (HookStartPageBoxes), g_pageBar while it has the cursor
 };
 static thread_local PageBar t_page;
 static thread_local winrt::weak_ref<mux::FrameworkElement> t_newTabServed;  // the bar open (or closing) as the new tab's
@@ -580,7 +580,7 @@ static std::atomic<bool> g_pageBar{false};
 static bool BarOpen() { return InNewTabMode() || (g_pageBar.load() && FloatingNewTabOn()); }
 
 static void ResetPageBar() {
-    if (!g_pageBar.exchange(false)) return;
+    if (!g_pageBar.exchange(false) && !t_page.start) return;
     EndSiteSearch();
     HideTopSites();
     t_page = {};
@@ -907,8 +907,8 @@ static void RefreshTopSites(bool changed = false) {
 // Hands `url` to Dia's own launch handler the way a second `Dia.exe <url>` does (Windows App SDK AppInstance
 // redirection, see newtab_url.h), but from inside Dia: no second Dia.exe to start (that takes ~0.5 s,
 // loading Swift, ArcCore, crashpad and Sentry just to pass the URL on). This is Dia's path, so the
-// new tab opens like an external link, without the white flash Chromium's ProcessSingleton
-// (WM_COPYDATA) route brings. False when the request couldn't be queued: the caller starts Dia.exe.
+// new tab opens like an external link. (Chromium's own way, ProcessSingleton's WM_COPYDATA, won't do: Dia 1.13
+// answers it and opens nothing; 1.12 flashed white.) False when the request couldn't be queued: the caller starts Dia.exe.
 static bool RedirectLaunchToSelf(const std::wstring& exePath, const std::wstring& url) {
     const std::wstring proc = newtab::WinAppSdkAppId(exePath) + L"_" + std::to_wstring(GetCurrentProcessId());
     struct Handle {
@@ -991,28 +991,15 @@ static void OpenInNewTabDirect(const std::wstring& rawInput, const std::wstring&
             wchar_t exeBuf[MAX_PATH * 2] = {};
             DWORD exeLen = GetModuleFileNameW(nullptr, exeBuf, (DWORD)std::size(exeBuf));
             std::wstring exePath(exeBuf, exeLen);
-            std::wstring cwd;
-            wchar_t cwdBuf[MAX_PATH * 2] = {};
-            if (DWORD n = GetCurrentDirectoryW((DWORD)std::size(cwdBuf), cwdBuf); n > 0 && n < std::size(cwdBuf))
-                cwd.assign(cwdBuf, n);
-            else if (auto slash = exePath.find_last_of(L'\\'); slash != std::wstring::npos)
-                cwd = exePath.substr(0, slash);
-
+            std::wstring folder = exePath.substr(0, exePath.find_last_of(L'\\'));
+            std::wstring cmd = L"\"" + exePath + L"\" \"" + url + L"\"";
             if (RedirectLaunchToSelf(exePath, url)) {
                 Log("floating new tab: opened via AppInstance redirect");
-                if (SUCCEEDED(co)) CoUninitialize();
-                return;
-            }
-
-            // Fallback: spawn Dia.exe <url>, which makes the same AppInstance redirect and exits (~0.5 s).
-            if (!exePath.empty()) {
-                std::wstring cmd = L"\"" + exePath + L"\" \"" + url + L"\"";
-                std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
-                cmdBuf.push_back(L'\0');
+            } else {  // a second Dia.exe passes it on and exits (~0.5 s)
                 STARTUPINFOW si{sizeof(si)};
                 PROCESS_INFORMATION pi{};
-                BOOL created = CreateProcessW(exePath.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE,
-                                              CREATE_NO_WINDOW, nullptr, cwd.empty() ? nullptr : cwd.c_str(), &si, &pi);
+                BOOL created = CreateProcessW(exePath.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                                              nullptr, folder.c_str(), &si, &pi);
                 if (created) {
                     CloseHandle(pi.hThread);
                     CloseHandle(pi.hProcess);
@@ -1030,11 +1017,7 @@ void Ui_OpenInNewTab(const std::wstring& text) { OpenInNewTabDirect(text); }
 
 static void SendKeys(std::initializer_list<std::pair<WORD, bool>> keys);
 
-// Extracts the target URL or query from a suggestion row inside CommandBarContainerRoot.
-// Sets isSwitchToTab=true when the row is a "Switch to tab" action (which Dia should handle natively).
-static std::wstring ExtractSuggestionRowDestination(const mux::DependencyObject& row, bool& isSwitchToTab) {
-    isSwitchToTab = false;
-    if (!row) return L"";
+static std::vector<std::wstring> RowTexts(const mux::DependencyObject& row) {
     std::vector<std::wstring> texts;
     std::function<void(const mux::DependencyObject&, int)> walk = [&](const mux::DependencyObject& d, int depth) {
         if (!d || depth > 25) return;
@@ -1047,6 +1030,25 @@ static std::wstring ExtractSuggestionRowDestination(const mux::DependencyObject&
         for (int i = 0; i < n; i++) walk(muxm::VisualTreeHelper::GetChild(d, i), depth + 1);
     };
     walk(row, 0);
+    return texts;
+}
+
+// The row that asks Dia's chat what was typed: Dia's to open, it's neither an address nor a search.
+static bool IsChatRow(const mux::DependencyObject& row) {
+    bool first = true;
+    for (auto const& t : RowTexts(row)) {
+        if (t.size() == 1 && (uint16_t)t[0] >= 0xE000) continue;  // an icon
+        if (!std::exchange(first, false) && newtab::IsChatLabel(t)) return true;  // (the first is what was typed)
+    }
+    return false;
+}
+
+// Extracts the target URL or query from a suggestion row inside CommandBarContainerRoot.
+// Sets isSwitchToTab=true when the row is a "Switch to tab" action (which Dia should handle natively).
+static std::wstring ExtractSuggestionRowDestination(const mux::DependencyObject& row, bool& isSwitchToTab) {
+    isSwitchToTab = false;
+    if (!row) return L"";
+    std::vector<std::wstring> texts = RowTexts(row);
 
     std::wstring bestUrl;
     std::wstring firstText;
@@ -1422,7 +1424,8 @@ static void OpenInThisTab(const std::wstring& url) {
     t_page.done = true;
     EndSiteSearch();
     HideTopSites();
-    unsigned id = HideDressedBar();
+    if (t_page.start) box.Focus(mux::FocusState::Programmatic);  // (a click on the button took it)
+    unsigned id = t_page.start ? 0 : HideDressedBar();
     box.Document().SetText(winrt::Microsoft::UI::Text::TextSetOptions::None, url);
     box.Document().Selection().SetRange((int)url.size(), (int)url.size());
     AfterFrames(8, [layout = t_page.layout] {
@@ -1695,7 +1698,7 @@ static muxc::Border TopSiteRow(const TopSite& site, bool open, int index, const 
 
 static void RefreshTopSiteRows() {
     auto box = t_site.box.get();
-    bool want = box && BarOpen() && !t_site.on && TopSitesOn();
+    bool want = box && BarOpen() && !t_site.on && TopSitesOn() && (InNewTabMode() || !t_page.start);
     if (want) {
         std::wstring text = newtab::Trim(ReadQueryText(box));
         if (InNewTabMode()) {
@@ -1787,6 +1790,45 @@ static void HookSiteSearch(const mux::FrameworkElement& qbox) {
     });
     box.TextChanged(changed);
     box.SelectionChanged(changed);  // (Dia selects what it filled in after it sets the text)
+}
+
+static void MoveSelection(int by) {
+    WORD key = by < 0 ? VK_UP : VK_DOWN;
+    for (int k = std::abs(by); k > 0; k--) SendKeys({{key, true}, {key, false}});
+}
+
+// Tab, with no site to search: moves to the row for Dia's chat, as the arrow keys would.
+static bool PickChatRow() {
+    auto box = t_site.box.get();
+    if (!box || !BarOpen() || t_site.on) return false;
+    for (auto h : FindNodes(L"SuggestionsListView")) {
+        auto lv = Obj<muxc::ListViewBase>(h);
+        if (!lv || lv.XamlRoot() != box.XamlRoot() || !ShownOnScreen(lv)) continue;
+        std::string rows;  // (for the log: how long the texts are, not what they say)
+        int count = (int)lv.Items().Size(), at = lv.SelectedIndex();
+        for (int i = 0; i < count; i++) {
+            auto row = lv.ContainerFromIndex(i);
+            if (!row) continue;
+            if (!IsChatRow(row)) {
+                rows += " |";
+                for (auto const& t : RowTexts(row)) rows += " " + std::to_string(t.size());
+                continue;
+            }
+            g_newTabClearOnOpen = false;
+            g_newTabUserArrowed = true;
+            MoveSelection(i - (std::max)(at, 0));
+            AfterFrames(6, [weak = winrt::make_weak(lv), i] {  // (there may have been none selected yet)
+                auto l = weak.get();
+                int now = l ? l.SelectedIndex() : -1;
+                if (now < 0 || now == i || !BarOpen()) return;
+                if (auto r = l.ContainerFromIndex(i); r && IsChatRow(r)) MoveSelection(i - now);
+            });
+            Log("floating bar: Tab to the chat row (%d, from %d)", i, at);
+            return true;
+        }
+        Log("floating bar: Tab, no chat row in %d:%s", count, rows.c_str());
+    }
+    return false;
 }
 
 // Tab in the floating bar. False when there's no site to search: the key is Dia's then.
@@ -1909,7 +1951,7 @@ static void OnCommandBarPopoverVisibility(const mux::FrameworkElement& layout) {
     }
 }
 
-static void NoteCloseAsked();
+static void NoteCloseAsked(void* list);
 static void HandleFloatingNewTabSubmit() {
     if (!InNewTabMode() && g_pageBar.load() && t_site.box.get()) {  // Ctrl+L: a site's search or a picked row
         if (t_rows.selected >= 0) return OpenTopSite(t_rows.selected);
@@ -1940,10 +1982,10 @@ static void HandleFloatingNewTabSubmit() {
     std::wstring dest;
     if (g_newTabUserArrowed.load() && !t_site.on) {  // (searching a site, the suggestions are hidden)
         if (auto row = SelectedSuggestionContainer(bar)) {
-            bool isSwitch = false;
-            dest = ExtractSuggestionRowDestination(row, isSwitch);
+            bool isSwitch = IsChatRow(row);
+            if (!isSwitch) dest = ExtractSuggestionRowDestination(row, isSwitch);
             if (isSwitch) {
-                // Let Dia natively switch to the existing tab.
+                // Dia switches to the open tab, or asks its chat, itself.
                 ResetNewTabMode();
                 SendKeys({{VK_RETURN, true}, {VK_RETURN, false}});
                 return;
@@ -2024,11 +2066,11 @@ static void HookFloatingCommandBar(const mux::FrameworkElement& layout, const mu
                         return;
                     }
                     if (!rowItem || !InNewTabMode()) return;
-                    bool isSwitch = false;
-                    std::wstring dest = ExtractSuggestionRowDestination(rowItem, isSwitch);
+                    bool isSwitch = IsChatRow(rowItem);
+                    std::wstring dest = isSwitch ? L"" : ExtractSuggestionRowDestination(rowItem, isSwitch);
                     if (isSwitch) {
                         ResetNewTabMode();
-                        return;  // Let Dia switch to the existing tab natively.
+                        return;  // Dia switches to the open tab, or asks its chat, itself.
                     }
                     if (dest.empty()) return;
                     rowItem.ReleasePointerCaptures();
@@ -2101,6 +2143,60 @@ static void HookPageBar(const mux::FrameworkElement& layout, const mux::Framewor
     }
 }
 
+// The New Tab page's own box, while it has the cursor: Tab works there as in the Ctrl+L bar (a site's search, the
+// row for Dia's chat), and what's picked opens in the same tab. All else is Dia's.
+static void EnterStartPageBox(const mux::FrameworkElement& bar) {
+    if (InNewTabMode() || !FloatingNewTabOn() || !bar.IsLoaded()) return;
+    auto qbox = FindQueryBoxInBar(bar);
+    if (!qbox) return;
+    if (t_page.bar.get() != bar || t_page.done || !t_site.box.get()) {
+        ResetPageBar();
+        EndSiteSearch();
+        HideTopSites();
+        t_page.start = true;
+        t_page.bar = t_page.layout = winrt::make_weak(bar);
+        t_page.openedAt = NowMs();
+        g_pageBar = true;
+        ReadForBar();
+        HookSiteSearch(qbox);
+    }
+    g_pageBar = true;
+    g_siteOn = t_site.on;
+}
+
+void HookStartPageBoxes() {
+    static thread_local unsigned long long t_rev = ~0ull;
+    static thread_local std::vector<winrt::weak_ref<mux::FrameworkElement>> hooked;
+    unsigned long long rev = Engine_TreeRevision();
+    if (!FloatingNewTabOn() || rev == t_rev) return;
+    t_rev = rev;
+    for (auto h : FindNodes(L"CommandBarContainerRoot")) {
+        auto bar = Obj<mux::FrameworkElement>(h);
+        if (!bar || !bar.IsLoaded() || InPopover(bar)) continue;
+        auto box = FindQueryBoxInBar(bar);
+        if (!box || !FirstSeen(hooked, box)) continue;
+        HookFloatingCommandBar(nullptr, bar);  // (clicks on its button, and its end)
+        auto weak = winrt::make_weak(bar);
+        box.GotFocus([weak](auto&&, auto&&) {
+            try {
+                if (auto b = weak.get(); b && !InPopover(b)) EnterStartPageBox(b);
+            } catch (...) {
+            }
+        });
+        box.LostFocus([weak](auto&&, auto&&) {
+            try {
+                auto b = weak.get();
+                if (!b || !t_page.start || t_page.bar.get() != b) return;
+                auto root = b.XamlRoot();
+                auto now = root ? mux::Input::FocusManager::GetFocusedElement(root).try_as<mux::DependencyObject>() : nullptr;
+                if (!now || !InsideOf(now, b)) g_pageBar = false;
+            } catch (...) {
+            }
+        });
+        if (box.as<muxc::Control>().FocusState() != mux::FocusState::Unfocused) EnterStartPageBox(bar);
+    }
+}
+
 // The floating bar, Ctrl+T's or Ctrl+L's, is on screen.
 bool CommandBarShowing() {
     for (auto h : FindNodes(L"CommandBarContainerRoot")) {
@@ -2120,8 +2216,37 @@ static bool HasVisibleCommandBarPopover() {
     return false;
 }
 
+static bool EmptyRowHidden();
+// The window in front shows a New Tab page: Dia has no bar to float over its own box there.
+static bool OnNewTabPage() {
+    for (auto h : FindNodes(L"CommandBarContainerRoot")) {
+        auto bar = Obj<mux::FrameworkElement>(h);
+        if (!bar || !bar.XamlRoot() || InPopover(bar) || bar.ActualWidth() < 1 || !ShownOnScreen(bar)) continue;
+        if (TopWindowFor(bar.XamlRoot()) == GetForegroundWindow()) return true;
+    }
+    return false;
+}
+
+// On the empty page (see HideEmptyRows) its own box is the one to type in: a second New Tab would only be in the way.
+static bool FocusEmptyPageBox() {
+    if (!EmptyRowHidden()) return false;
+    for (auto h : FindNodes(L"CommandBarContainerRoot")) {
+        auto bar = Obj<mux::FrameworkElement>(h);
+        if (!bar || !bar.XamlRoot() || InPopover(bar) || bar.ActualWidth() < 1 || !ShownOnScreen(bar)) continue;
+        if (TopWindowFor(bar.XamlRoot()) != GetForegroundWindow()) continue;
+        auto box = FindQueryBoxInBar(bar);
+        if (box && box.as<muxc::Control>().Focus(mux::FocusState::Programmatic)) return true;
+    }
+    return false;
+}
+
 static void OpenFloatingNewTab() {
     if (!FloatingNewTabOn()) return;
+    if (!InNewTabMode() && OnNewTabPage() && FocusEmptyPageBox()) return Log("floating new tab: on the empty page, to its box");
+    if (!InNewTabMode() && OnNewTabPage()) {  // another New Tab, as Dia's own Ctrl+T (our hook lets sent keys by)
+        Log("floating new tab: on a New Tab page, left to Dia");
+        return SendKeys({{VK_CONTROL, true}, {'T', true}, {'T', false}, {VK_CONTROL, false}});
+    }
     if (InNewTabMode() && HasVisibleCommandBarPopover()) {
         ResetNewTabMode();
         SendKeys({{VK_ESCAPE, true}, {VK_ESCAPE, false}});
@@ -2187,7 +2312,7 @@ static LRESULT CALLBACK FloatingNewTabWindowProc(HWND hwnd, UINT msg, WPARAM wp,
             if (wp == 0) RefreshTopSiteRows();
             else if (wp == VK_UP || wp == VK_DOWN) MoveTopSite(wp == VK_UP ? -1 : 1);
             else if (wp == VK_BACK) LeaveSiteSearch();
-            else if (!StartSiteSearch()) SendKeys({{VK_TAB, true}, {VK_TAB, false}});
+            else if (!StartSiteSearch() && !PickChatRow()) SendKeys({{VK_TAB, true}, {VK_TAB, false}});
         } catch (...) {
         }
         return 0;
@@ -2208,7 +2333,7 @@ static LRESULT CALLBACK FloatingNewTabKeyProc(int code, WPARAM wp, LPARAM lp) {
                 DWORD fgPid = 0;
                 GetWindowThreadProcessId(GetForegroundWindow(), &fgPid);
                 if (fgPid == GetCurrentProcessId()) {
-                    NoteCloseAsked();
+                    NoteCloseAsked(nullptr);
                     if (HWND target = g_newTabKeyWindow.load()) PostMessageW(target, WM_FLOATING_NEW_TAB, 1, 0);
                 }
             }
@@ -2765,8 +2890,10 @@ struct LastTabState {
     double selectedAt = -1e9;  // when an ordinary tab of this space was last seen selected
     std::wstring title;        // that tab's title, and how many tabs had it / were in the dock then
     int sameTitle = 0, docked = 0;
+    bool had = false;          // it had ordinary tabs when last looked at
     double goneAt = 0;         // when its last ordinary tab went; 0: not waiting to open a new one
     double openedAt = -1e9;    // when a new tab was last opened for it
+    double clearedAt = -1e9;   // when its "close all" button was pressed, with one of its tabs on screen
 };
 static thread_local std::map<void*, LastTabState> t_lastTab;
 static thread_local std::vector<LastTabRow> t_lastTabRows;
@@ -2792,21 +2919,64 @@ static bool TabRowSelected(const muxc::UserControl& row) {
     return b && b.Color().A == 255;
 }
 
-// The title of the tab a window shows. Dia names the window "<space>: <tab title>"; the selected row in the
-// sidebar tells where the title starts (either part can have a ": " of its own).
-std::wstring ActiveTabTitle(const mux::XamlRoot& root) {
+static std::wstring WindowTitle(const mux::XamlRoot& root) {
     HWND top = root ? TopWindowFor(root) : nullptr;
     wchar_t buf[512];
     int n = top ? GetWindowTextW(top, buf, ARRAYSIZE(buf)) : 0;
-    std::wstring name(buf, n > 0 ? n : 0);
-    if (name.empty()) return name;
-    if (FloatingNewTabOn())  // (the rows are only kept up to date then)
-        for (auto& r : t_lastTabRows) {
-            auto row = r.row.get();
-            if (!row || !row.IsLoaded() || row.XamlRoot() != root || !TabRowSelected(row)) continue;
-            auto title = TabRowTitle(row);
-            if (!title.empty() && (name == title || name.ends_with(L": " + title))) return title;
+    return std::wstring(buf, n > 0 ? n : 0);
+}
+
+// The row of the tab a window shows, among its rows: the opaque one or, where none is (Dia 1.13), the only one whose
+// title the window has. Null when that's not clear.
+muxc::UserControl CurrentTabRow(const std::vector<muxc::UserControl>& rows, const mux::XamlRoot& root) {
+    for (auto const& row : rows)
+        if (TabRowSelected(row)) return row;
+    std::wstring name = WindowTitle(root);
+    muxc::UserControl found{nullptr};
+    for (auto const& row : rows) {
+        auto title = TabRowTitle(row);
+        if (!newtab::WindowShows(name, title)) continue;
+        if (found) return nullptr;
+        found = row;
+    }
+    return found;
+}
+
+// The ordinary tab on screen in each window. Its row usually has an opaque background; where no row has one,
+// it's the row whose title the window has.
+static std::vector<LastTabRow> OrdinaryTabsOnScreen() {
+    std::vector<LastTabRow> out;
+    std::vector<mux::XamlRoot> marked;  // windows with an opaque row, pinned ones included
+    for (auto& r : t_lastTabRows)
+        if (auto row = r.row.get(); row && row.IsLoaded() && row.XamlRoot() && TabRowSelected(row)) {
+            marked.push_back(row.XamlRoot());
+            if (r.ordinary) out.push_back(r);
         }
+    std::map<void*, std::wstring> names;
+    for (auto& r : t_lastTabRows) {
+        auto row = r.ordinary ? r.row.get() : nullptr;
+        auto root = row && row.IsLoaded() ? row.XamlRoot() : nullptr;
+        if (!root || std::find(marked.begin(), marked.end(), root) != marked.end()) continue;
+        auto [name, fresh] = names.try_emplace(winrt::get_abi(root));
+        if (fresh) name->second = WindowTitle(root);
+        auto title = TabRowTitle(row);
+        if (newtab::WindowShows(name->second, title)) out.push_back(r);
+    }
+    return out;
+}
+
+// The title of the tab a window shows. Dia names the window "<space>: <tab title>"; the selected row in the
+// sidebar tells where the title starts (either part can have a ": " of its own).
+std::wstring ActiveTabTitle(const mux::XamlRoot& root) {
+    std::wstring name = WindowTitle(root);
+    if (name.empty()) return name;
+    if (FloatingNewTabOn()) {  // (the rows are only kept up to date then)
+        std::vector<muxc::UserControl> rows;
+        for (auto& r : t_lastTabRows)
+            if (auto row = r.row.get(); row && row.IsLoaded() && row.XamlRoot() == root) rows.push_back(row);
+        if (auto row = CurrentTabRow(rows, root))
+            if (auto title = TabRowTitle(row); newtab::WindowShows(name, title)) return title;
+    }
     auto colon = name.find(L": ");
     return colon == std::wstring::npos ? name : name.substr(colon + 2);
 }
@@ -2917,7 +3087,28 @@ static void ReadLastTabRows() {
 }
 
 static std::atomic<double> g_closeAskedAt{-1e9};  // when a tab was last asked to close (Ctrl+W, its x, middle click)
-static void NoteCloseAsked() { g_closeAskedAt = NowMs(); }
+static std::atomic<void*> g_closeList{nullptr};    // ... the space's list its row is in; null for Ctrl+W (the tab on screen)
+static void NoteCloseAsked(void* list) {
+    g_closeList = list;
+    g_closeAskedAt = NowMs();
+}
+
+// The button on the separator that closes all ordinary tabs of its space. Noted on the press, as Dia closes them
+// before the release gets here; pressing anything else in the sidebar takes it back.
+static void NoteCloseAll(const mux::DependencyObject& source, const mux::FrameworkElement& root) {
+    for (auto& [id, st] : t_lastTab) st.clearedAt = -1e9;
+    bool button = false;
+    for (auto d = source; d && d != root; d = muxm::VisualTreeHelper::GetParent(d)) {
+        auto fe = d.try_as<mux::FrameworkElement>();
+        if (!fe) continue;
+        if (fe.Name() == L"CloseAllButton") button = true;
+        if (!button || fe.Name() != L"TabSeparatorRow") continue;
+        auto panel = muxm::VisualTreeHelper::GetParent(fe);
+        auto it = panel ? t_lastTab.find(winrt::get_abi(panel.as<muxc::Panel>())) : t_lastTab.end();
+        if (it != t_lastTab.end() && NowMs() - it->second.selectedAt < 600) it->second.clearedAt = NowMs();
+        return;
+    }
+}
 
 // Notes a middle click on an ordinary tab (on the press, as Dia may not wait for the release) or a click on a
 // button in it (its x). Whether it closes shows in what happens next.
@@ -2932,6 +3123,7 @@ static void HookTabCloses(const mux::XamlRoot& root) {
                 auto self = s.try_as<mux::FrameworkElement>();
                 if (!self || !FloatingNewTabOn()) return;
                 auto kind = e.GetCurrentPoint(self).Properties().PointerUpdateKind();
+                if (kind == Kind::LeftButtonPressed) return NoteCloseAll(e.OriginalSource().try_as<mux::DependencyObject>(), self);
                 bool middle = kind == Kind::MiddleButtonPressed || kind == Kind::MiddleButtonReleased;
                 if (!middle && kind != Kind::LeftButtonReleased) return;
                 bool button = middle;
@@ -2942,7 +3134,7 @@ static void HookTabCloses(const mux::XamlRoot& root) {
                     if (!uc || !button) continue;
                     for (auto& r : t_lastTabRows)
                         if (r.ordinary && r.row.get() == uc) {
-                            NoteCloseAsked();
+                            NoteCloseAsked(r.panel);
                             ScheduleLastTabCheck();
                             return;
                         }
@@ -2983,12 +3175,41 @@ static int OrdinaryTabCount(const muxc::Panel& panel) {
 static thread_local double t_viewAddedAt = -1e9;  // when Dia last put another tab's page on screen
 void NoteTabView() { t_viewAddedAt = NowMs(); }
 
+// When a window's title last changed: another tab came on screen (or its page took another title). Dia gives tabs
+// shorter names of its own in the sidebar, so a row can't always be told by the window's title.
+struct WindowName {
+    std::wstring name;
+    double changedAt = -1e9;
+};
+static thread_local std::map<HWND, WindowName> t_windowNames;
+static void ReadWindowNames(double now) {
+    for (auto it = t_windowNames.begin(); it != t_windowNames.end();) it = IsWindow(it->first) ? std::next(it) : t_windowNames.erase(it);
+    for (auto& [id, st] : t_lastTab) {
+        auto panel = st.panel.get();
+        auto root = panel && panel.IsLoaded() ? panel.XamlRoot() : nullptr;
+        HWND top = root ? TopWindowFor(root) : nullptr;
+        if (!top) continue;
+        auto [it, fresh] = t_windowNames.try_emplace(top);
+        auto name = WindowTitle(root);
+        if (it->second.name == name) continue;
+        it->second.name = name;
+        if (!fresh) it->second.changedAt = now;
+    }
+}
+static double WindowNameChangedAt(HWND top) {
+    auto it = t_windowNames.find(top);
+    return it == t_windowNames.end() ? -1e9 : it->second.changedAt;
+}
+
 // Dia moves to a pinned tab at once but keeps the closed tab's row for its ~200 ms animation. When the only
 // ordinary tab, on screen until now, was asked to close and another page comes in, that's it closed. (The pinned
 // tab lights up in the sidebar only some frames after its page shows.)
 static bool LastTabClosing(const muxc::Panel& panel, const LastTabState& st, double now) {
-    if (now - g_closeAskedAt.load() > 800 || now - st.selectedAt > 600 || OrdinaryTabCount(panel) != 1) return false;
-    if (now - t_viewAddedAt < 300 && t_viewAddedAt > g_closeAskedAt.load() - 100) return true;
+    if (now - g_closeAskedAt.load() > 800 || OrdinaryTabCount(panel) != 1) return false;
+    void* list = g_closeList.load();  // (every space has a list: only the one the tab was closed in counts)
+    if (list ? list != winrt::get_abi(panel) : now - st.selectedAt > 600) return false;
+    double changedAt = (std::max)(t_viewAddedAt, WindowNameChangedAt(TopWindowFor(panel.XamlRoot())));
+    if (now - changedAt < 300 && changedAt > g_closeAskedAt.load() - 100) return true;
     for (auto& r : t_lastTabRows) {
         auto row = r.row.get();
         if (row && !r.ordinary && row.IsLoaded() && row.XamlRoot() == panel.XamlRoot() && TabRowSelected(row)) return true;
@@ -3027,16 +3248,104 @@ static bool PressNewTabButton(const muxc::Panel& tabs) {
     return true;
 }
 
+// ---- With no tabs left there's an empty page, as in Arc: Dia's New Tab page, kept out of the sidebar's list. Its row
+// comes back once a page opens in it, or another tab joins it.
+static thread_local std::vector<winrt::weak_ref<mux::FrameworkElement>> t_emptyRows;  // the rows hidden, in their list
+
+static bool EmptyRowHidden() {
+    return std::any_of(t_emptyRows.begin(), t_emptyRows.end(), [](auto& w) { return w.get() != nullptr; });
+}
+
+static thread_local std::wstring t_newTabTitle = L"New Tab";  // as Dia titles it (learned, for other languages)
+
+static void ShowEmptyRows() {
+    for (auto& w : t_emptyRows)
+        if (auto el = w.get()) el.Visibility(mux::Visibility::Visible);
+    t_emptyRows.clear();
+}
+
+static void HideEmptyRows(double now) {
+    std::vector<mux::FrameworkElement> hide;
+    for (auto& [id, st] : t_lastTab) {
+        auto panel = st.panel.get();
+        if (!panel || !panel.IsLoaded() || !panel.XamlRoot()) continue;
+        std::vector<mux::FrameworkElement> items;
+        bool after = false;
+        for (auto const& c : panel.Children()) {
+            auto fe = c.try_as<mux::FrameworkElement>();
+            if (fe && fe.Name() == L"TabSeparatorRow") after = true;
+            else if (after && c.try_as<muxc::Grid>()) items.push_back(fe);
+        }
+        bool opened = now - st.openedAt < 1000;  // just now, for the last tab (whose row may still be on its way out)
+        if (items.empty() || (items.size() > 1 && !opened)) continue;
+        for (auto& r : t_lastTabRows) {
+            auto row = r.ordinary && r.panel == id ? r.row.get() : nullptr;
+            if (!row || !row.IsLoaded()) continue;
+            auto item = std::find_if(items.begin(), items.end(), [&](auto& el) { return InsideOf(row, el); });
+            if (item == items.end()) continue;
+            auto title = TabRowTitle(row);
+            if (opened && items.size() == 1 && !title.empty() && title != t_newTabTitle && OnNewTabPage() &&
+                newtab::WindowShows(WindowTitle(panel.XamlRoot()), title))
+                t_newTabTitle = title;
+            if (title == t_newTabTitle || (opened && title.empty())) hide.push_back(*item);
+        }
+    }
+    for (auto& w : t_emptyRows)
+        if (auto el = w.get(); el && std::find(hide.begin(), hide.end(), el) == hide.end()) el.Visibility(mux::Visibility::Visible);
+    if (hide.size() != t_emptyRows.size()) Log("empty page: %zu rows hidden", hide.size());
+    t_emptyRows.clear();
+    for (auto& el : hide) {
+        if (el.Visibility() != mux::Visibility::Collapsed) el.Visibility(mux::Visibility::Collapsed);
+        t_emptyRows.push_back(winrt::make_weak(el));
+    }
+}
+
+// Dia just started and has no ordinary tab: it would show a pinned one. Once, when its tab lists have all come in
+// (they arrive one by one, ordinary tabs last) and stayed the same for a while.
+static void OpenNewTabAtStart(double now) {
+    static thread_local bool done = false;
+    static thread_local size_t rows = 0;
+    static thread_local double since = 0;
+    if (done) return;
+    FILETIME born{}, x{}, at{};
+    GetProcessTimes(GetCurrentProcess(), &born, &x, &x, &x);
+    GetSystemTimeAsFileTime(&at);
+    auto ticks = [](const FILETIME& t) { return (long long)(((unsigned long long)t.dwHighDateTime << 32) | t.dwLowDateTime); };
+    if (ticks(at) - ticks(born) > 30ll * 10'000'000) {  // tweaks attached later, or no list ever came
+        done = true;
+        return;
+    }
+    if (t_lastTabRows.size() != rows || !since) {
+        rows = t_lastTabRows.size();
+        since = now;
+    }
+    if (t_lastTab.empty() || now - since < 1500) return;
+    for (auto& [id, st] : t_lastTab) {
+        auto panel = st.panel.get();
+        auto root = panel && panel.IsLoaded() ? panel.XamlRoot() : nullptr;
+        HWND top = root ? TopWindowFor(root) : nullptr;
+        if (!top || !IsWindowVisible(top) || !InSidebarView(panel)) continue;
+        done = true;
+        if (HasOrdinaryTabs(panel)) return;
+        Log("floating new tab: started with no tabs, opening a new one");
+        st.openedAt = now;
+        if (!PressNewTabButton(panel)) Log("floating new tab: no New tab button to press");
+        return;
+    }
+}
+
 void CheckLastTabClosed() {
     if (!FloatingNewTabOn()) {
+        ShowEmptyRows();
         t_lastTab.clear();
         return;
     }
     ReadLastTabRows();
     double now = NowMs();
-    for (auto& r : t_lastTabRows) {
+    OpenNewTabAtStart(now);
+    HideEmptyRows(now);
+    for (auto& r : OrdinaryTabsOnScreen()) {
         auto row = r.row.get();
-        if (!r.ordinary || !row || !row.IsLoaded() || !TabRowSelected(row)) continue;
         auto it = t_lastTab.find(r.panel);
         if (it == t_lastTab.end()) continue;
         auto& st = it->second;
@@ -3045,28 +3354,56 @@ void CheckLastTabClosed() {
         st.sameTitle = TabsTitled(row.XamlRoot(), st.title);
         st.docked = DockedTabs(row.XamlRoot());
     }
+    ReadWindowNames(now);
     std::vector<muxc::Panel> open;  // (pressed after the loop: Dia may change the lists right then)
     for (auto& [id, st] : t_lastTab) {
         auto panel = st.panel.get();
         if (!panel || !panel.IsLoaded()) {
             st.goneAt = 0;
+            st.had = false;
             continue;
         }
         if (now - st.openedAt < 500) continue;  // the closed tab's row is still on its way out
         auto root = panel.XamlRoot();
         HWND top = root ? TopWindowFor(root) : nullptr;
         if (!top || !IsWindowVisible(top)) continue;
-        if (HasOrdinaryTabs(panel)) {
+        bool any = HasOrdinaryTabs(panel);
+        if (now - st.clearedAt < 5000 && st.selectedAt < now && (!any || t_viewAddedAt > st.clearedAt)) {
+            Log("floating new tab: all tabs closed, opening a new one (%.0f ms after the click)", now - st.clearedAt);
             st.goneAt = 0;
+        } else if (any) {
+            st.goneAt = 0;
+            st.had = true;
+            if (OrdinaryTabCount(panel) == 1)  // to tell, once it's gone, whether it was only moved
+                for (auto& r : t_lastTabRows)
+                    if (auto row = r.ordinary && r.panel == id ? r.row.get() : nullptr) {
+                        auto title = TabRowTitle(row);
+                        if (title.empty()) continue;
+                        st.title = title;
+                        st.sameTitle = TabsTitled(root, title);
+                        st.docked = DockedTabs(root);
+                    }
             if (!LastTabClosing(panel, st, now)) continue;
             Log("floating new tab: last tab closing, opening a new one (%.0f ms after the close, %.0f ms after the page changed)",
                 now - g_closeAskedAt.load(), now - t_viewAddedAt);
         } else {
             // Closed some other way (its menu), or pinned, docked or moved to another space: then it's still there.
             if (!st.goneAt) {
+                if (!st.had) continue;
+                st.had = false;
+                double seen = (std::max)(st.selectedAt, WindowNameChangedAt(top));
                 // Only when the tab that went was the one being looked at (closing one in the background from a
                 // pinned tab changes nothing on screen).
-                if (now - st.selectedAt > 600) continue;
+                if (now - seen > 600) {
+                    Log("floating new tab: last tab gone, left alone (it wasn't on screen)");
+                    st.selectedAt = -1e9;
+                    continue;
+                }
+                if (st.title == t_newTabTitle && now - g_closeAskedAt.load() > 1500) {
+                    Log("floating new tab: the empty page's tab is gone, left alone (another tab was picked)");
+                    st.selectedAt = -1e9;
+                    continue;
+                }
                 st.goneAt = now;
             }
             // A moment for Dia to show the tab again if it was only moved; a held button may be dragging it.
@@ -3077,11 +3414,14 @@ void CheckLastTabClosed() {
             st.goneAt = 0;
             bool moved = DockedTabs(root) > st.docked || (!st.title.empty() && TabsTitled(root, st.title) >= st.sameTitle);
             st.selectedAt = -1e9;
-            if (moved) continue;
+            if (moved) {
+                Log("floating new tab: last tab gone, left alone (moved, it seems)");
+                continue;
+            }
             Log("floating new tab: last tab closed, opening a new one");
         }
         st.openedAt = now;
-        st.selectedAt = -1e9;
+        st.selectedAt = st.clearedAt = -1e9;
         g_closeAskedAt = -1e9;
         open.push_back(panel);
     }

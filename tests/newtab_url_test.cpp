@@ -62,7 +62,12 @@ int main() {
         assert(MatchSite(L"yt", {})->name == L"YouTube");
         assert(MatchSite(L"google", mine)->name == L"Google");
         assert(MatchSite(L"google m", mine)->name == L"Google Maps");
-        assert(!MatchSite(L"yo", mine) && !MatchSite(L"", mine) && !MatchSite(L"youtube.com", mine) && !MatchSite(L"yt cats", mine));
+        assert(MatchSite(L"youtube.com", mine) == &mine[0]);
+        assert(MatchSite(L"www.reddit.com/", mine)->name == L"Reddit");
+        assert(!MatchSite(L"reddit.com/r/dia", mine) && !MatchSite(L"example.com", mine));
+        assert(IsChatLabel(L"\u2014 Chat") && IsChatLabel(L"Ask Dia") && !IsChatLabel(L"\u2014 ChatGPT"));
+        assert(!IsChatLabel(L"\u2014 Google") && !IsChatLabel(L"chat.com") && !IsChatLabel(L""));
+        assert(!MatchSite(L"yo", mine) && !MatchSite(L"", mine) && !MatchSite(L"yt cats", mine));
 
         std::wstring q;
         assert(TypedShortcut(L"yt cats", mine, q) == &mine[0] && q == L"cats");
@@ -123,6 +128,11 @@ int main() {
             assert(left.size() == 1 && left[0].url == all[0].url);
             assert(next.size() == 1 && next[0].url == L"https://www.video.example/");
         }
+        assert(WindowShows(L"home: New Tab", L"New Tab") && WindowShows(L"New Tab", L"New Tab"));
+        assert(WindowShows(L"home: A long page title that goes o\u2026", L"A long page title that goes on and on"));
+        assert(WindowShows(L"home: Dia: a browser that thin\u2026", L"Dia: a browser that thinks with you"));
+        assert(!WindowShows(L"home: A long page title that goes o\u2026", L"A long page") && !WindowShows(L"home: New Tab", L""));
+        assert(!WindowShows(L"home: Inbox | Example", L"Example") && !WindowShows(L"home: A\u2026", L"Another page"));
         assert(PlainTitle(L" (12) Inbox ") == L"inbox" && PlainTitle(L"(a long remark) Hi") == L"(a long remark) hi");
         assert(TellingTitle(h[6], h) == L"inbox");
         assert(TellingTitle(h[8], h).empty());

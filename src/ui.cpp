@@ -643,6 +643,7 @@ bool Ui_Tick() {
         if ((ArcWindowsOn() || FloatingNewTabOn()) && !ArcSidebarOn())
             HookCommandBarPopovers();  // (Arc mode hooks them already)
         if (tick % 3 == 0) HookSidebarNewTabButtons();
+        HookStartPageBoxes();
         CheckLastTabClosed();
         stage = "media";
         Media_Tick();

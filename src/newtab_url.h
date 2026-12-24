@@ -304,11 +304,33 @@ inline Site ShortcutSite(const std::wstring& name, const std::wstring& keyword, 
     return s;
 }
 
+// What Dia writes beside the suggestion that asks its own chat ("\u2014 Chat"; a search has "\u2014 Google").
+inline bool IsChatLabel(const std::wstring& text) {
+    std::wstring t = LowerAscii(text);
+    size_t from = t.find_first_not_of(L" \u2014\u2013-");
+    if (from == std::wstring::npos) return false;
+    t = Trim(t.substr(from));
+    return t == L"chat" || t == L"dia" || t == L"ask dia";
+}
+
 // The site Tab would search for what's typed: its whole name or shortcut, or the start of one (from three
 // letters: "you" is YouTube). Null when nothing fits.
 inline const Site* MatchSite(const std::wstring& typed, const std::vector<Site>& shortcuts) {
     std::wstring t = LowerAscii(Trim(typed));
     if (t.empty()) return nullptr;
+    // Its whole address will do too ("reddit.com").
+    if (std::wstring site = t.compare(0, 4, L"www.") == 0 ? t.substr(4) : t; site.find(L'.') != std::wstring::npos) {
+        if (site.back() == L'/') site.pop_back();
+        for (auto* list : {&shortcuts, &BuiltinSites()})
+            for (auto const& s : *list) {
+                std::wstring home = LowerAscii(SiteHome(s.url));
+                size_t from = home.find(L"://");
+                if (from == std::wstring::npos) continue;
+                home = home.substr(from + 3, home.size() - from - 4);
+                if (home.compare(0, 4, L"www.") == 0) home = home.substr(4);
+                if (home == site) return &s;
+            }
+    }
     const std::vector<Site>* lists[] = {&shortcuts, &BuiltinSites()};
     for (bool whole : {true, false}) {
         if (!whole && t.size() < 3) break;
@@ -422,6 +444,17 @@ inline std::wstring PlainTitle(const std::wstring& title) {
         if (size_t close = t.find(L") "); close != std::wstring::npos && close < 8) t = t.substr(close + 2);
     for (auto& c : t) c = (wchar_t)std::towlower(c);
     return t;
+}
+
+// Whether a window named `name` shows the tab with this title. Dia names it "<space>: <tab title>" and cuts a long
+// title short ("home: A long page title that goes o\u2026").
+inline bool WindowShows(const std::wstring& name, const std::wstring& title) {
+    if (title.empty()) return false;
+    if (name == title || name.ends_with(L": " + title)) return true;
+    if (name.empty() || name.back() != L'\u2026') return false;
+    size_t colon = name.find(L": "), from = colon == std::wstring::npos ? 0 : colon + 2;
+    std::wstring start = name.substr(from, name.size() - 1 - from);
+    return start.size() >= 12 && title.starts_with(start);
 }
 
 // The title an open tab of this page would have, or empty when another site has pages with the same one (Dia's

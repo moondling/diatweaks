@@ -294,6 +294,9 @@ struct ArcWinBar {
     // A local file's path and what fits of it (see LayoutArcWin), for the room it was fitted to.
     std::wstring pathFull, pathShown;
     double pathRoom = -1;
+    // The width the site's text was last given (see LayoutArcWin).
+    std::wstring widthText;
+    double width = 0;
 };
 
 // Bookmark in ⋯ menu: while Dia's bookmark editor is open, the hidden ☆ it's anchored to stays shown (no
@@ -433,6 +436,8 @@ bool InNewTabMode();
 void UpdateFloatingNewTabHook();
 void AfterFrames(int frames, std::function<void()> fn);
 void HookSidebarNewTabButtons();
+void HookStartPageBoxes();
+muxc::UserControl CurrentTabRow(const std::vector<muxc::UserControl>& rows, const mux::XamlRoot& root);
 void NoteTabView();
 void ScheduleLastTabCheck();
 void CheckLastTabClosed();
