@@ -577,10 +577,12 @@ struct PageBar {
 static thread_local PageBar t_page;
 static thread_local winrt::weak_ref<mux::FrameworkElement> t_newTabServed;  // the bar open (or closing) as the new tab's
 static std::atomic<bool> g_pageBar{false};
+static std::atomic<bool> g_chatPicked{false};  // (see PickChatRow)
 static bool BarOpen() { return InNewTabMode() || (g_pageBar.load() && FloatingNewTabOn()); }
 
 static void ResetPageBar() {
     if (!g_pageBar.exchange(false) && !t_page.start) return;
+    g_chatPicked = false;
     EndSiteSearch();
     HideTopSites();
     t_page = {};
@@ -593,6 +595,7 @@ static void ResetNewTabMode() {
     g_newTabClearOnOpen = false;
     g_newTabUserArrowed = false;
     g_newTabLayoutVisible = false;
+    g_chatPicked = false;
     t_newTabLayout = nullptr;
 }
 
@@ -1311,6 +1314,17 @@ static bool MakeSiteHint(const muxc::RichEditBox& box) {
     return true;
 }
 
+// The offer beside the text: "Search YouTube  Tab", or "Ask Dia  Tab"; chosen, it's a filled label without the key.
+static void PaintHint(const std::wstring& text, bool chosen) {
+    auto& s = t_site;
+    if (s.label.Text() != text) s.label.Text(text);
+    s.label.Opacity(chosen ? 0.9 : 0.65);
+    s.key.Visibility(chosen ? mux::Visibility::Collapsed : mux::Visibility::Visible);
+    s.hint.Padding({8, 0, chosen ? 8.0 : 0.0, 0});
+    s.hint.Background(chosen ? muxm::SolidColorBrush({0x38, 0x80, 0x80, 0x80}) : nullptr);
+    s.hint.Visibility(mux::Visibility::Visible);
+}
+
 static void RefreshSiteSearch() {
     auto box = t_site.box.get();
     if (!box || !BarOpen()) return;
@@ -1322,14 +1336,17 @@ static void RefreshSiteSearch() {
     auto mine = DiaShortcuts();
     auto site = g_newTabClearOnOpen.load() ? nullptr : newtab::MatchSite(TypedPart(box), mine);
     if (!site) {
-        if (t_site.hint) t_site.hint.Visibility(mux::Visibility::Collapsed);
         t_site.site = {};
+        // No site: Tab is for Dia's chat. (Not for the address the Ctrl+L bar opens with.)
+        std::wstring text = newtab::Trim(ReadQueryText(box));
+        bool typed = !text.empty() && !g_newTabClearOnOpen.load() && (InNewTabMode() || t_page.start || t_page.changed);
+        if (typed && MakeSiteHint(box)) PaintHint(L"Ask Dia", g_chatPicked.load());
+        else if (t_site.hint) t_site.hint.Visibility(mux::Visibility::Collapsed);
         return;
     }
     if (!MakeSiteHint(box)) return;
     t_site.site = *site;
-    t_site.label.Text((site->ask ? L"Ask " : L"Search ") + site->name);
-    t_site.hint.Visibility(mux::Visibility::Visible);
+    PaintHint((site->ask ? L"Ask " : L"Search ") + site->name, false);
 }
 
 // ---------------------------------------------------------------- Top and recent sites
@@ -1797,38 +1814,94 @@ static void MoveSelection(int by) {
     for (int k = std::abs(by); k > 0; k--) SendKeys({{key, true}, {key, false}});
 }
 
-// Tab, with no site to search: moves to the row for Dia's chat, as the arrow keys would.
-static bool PickChatRow() {
+// Tab chose Dia's chat, until you type or move on: Enter asks it, also when Dia's suggestions change in between
+// (which puts the selection back on the search).
+
+struct ChatRow {
+    muxc::ListViewBase list{nullptr};
+    int rows = 0, at = -1, selected = -1;  // at: the row for Dia's chat
+};
+static ChatRow FindChatRow() {
+    ChatRow r;
     auto box = t_site.box.get();
-    if (!box || !BarOpen() || t_site.on) return false;
+    if (!box) return r;
     for (auto h : FindNodes(L"SuggestionsListView")) {
         auto lv = Obj<muxc::ListViewBase>(h);
         if (!lv || lv.XamlRoot() != box.XamlRoot() || !ShownOnScreen(lv)) continue;
-        std::string rows;  // (for the log: how long the texts are, not what they say)
-        int count = (int)lv.Items().Size(), at = lv.SelectedIndex();
-        for (int i = 0; i < count; i++) {
+        r = {};
+        r.list = lv;
+        r.selected = lv.SelectedIndex();
+        // (By its rows, not lv.Items(): the list is filled by Dia.)
+        for (int i = 0; i < 30; i++) {
             auto row = lv.ContainerFromIndex(i);
-            if (!row) continue;
-            if (!IsChatRow(row)) {
-                rows += " |";
-                for (auto const& t : RowTexts(row)) rows += " " + std::to_string(t.size());
-                continue;
+            if (!row) break;
+            r.rows++;
+            if (IsChatRow(row)) {
+                r.at = i;
+                return r;
             }
-            g_newTabClearOnOpen = false;
-            g_newTabUserArrowed = true;
-            MoveSelection(i - (std::max)(at, 0));
-            AfterFrames(6, [weak = winrt::make_weak(lv), i] {  // (there may have been none selected yet)
-                auto l = weak.get();
-                int now = l ? l.SelectedIndex() : -1;
-                if (now < 0 || now == i || !BarOpen()) return;
-                if (auto r = l.ContainerFromIndex(i); r && IsChatRow(r)) MoveSelection(i - now);
-            });
-            Log("floating bar: Tab to the chat row (%d, from %d)", i, at);
-            return true;
         }
-        Log("floating bar: Tab, no chat row in %d:%s", count, rows.c_str());
     }
-    return false;
+    return r;
+}
+
+// Tab, with no site to search: chooses Dia's chat for what's typed, and moves to its row where Dia has one (it often
+// has none: for a word or two it only offers searches and pages). False: nothing typed, the key is Dia's.
+static bool PickChatRow() {
+    auto box = t_site.box.get();
+    if (!box || !BarOpen() || t_site.on || newtab::Trim(ReadQueryText(box)).empty()) return false;
+    auto r = FindChatRow();
+    g_newTabClearOnOpen = false;
+    g_chatPicked = true;
+    if (MakeSiteHint(box)) PaintHint(L"Ask Dia", true);
+    Log("floating bar: Tab, chat chosen (row %d, from %d, %d rows)", r.at, r.selected, r.rows);
+    if (r.at < 0) return true;
+    MoveSelection(r.at - (std::max)(r.selected, 0));
+    AfterFrames(6, [] {  // (there may have been none selected yet)
+        if (!g_chatPicked.load() || !BarOpen()) return;
+        if (auto n = FindChatRow(); n.at >= 0 && n.selected >= 0 && n.selected != n.at) MoveSelection(n.at - n.selected);
+    });
+    return true;
+}
+
+// Dia's own shortcut that sends what's typed to its chat, whatever it suggests. If it doesn't, the bar stays as it is:
+// a search isn't what was asked for.
+static void ForceChat() {
+    auto box = t_site.box.get();
+    if (!box) return;
+    Log("floating bar: asking the chat (no row, Ctrl+Alt+Enter)");
+    SendKeys({{VK_CONTROL, true}, {VK_MENU, true}, {VK_RETURN, true}, {VK_RETURN, false}, {VK_MENU, false}, {VK_CONTROL, false}});
+    AfterFrames(40, [weak = winrt::make_weak(box), text = ReadQueryText(box)] {
+        auto b = weak.get();
+        if (b && b.IsLoaded() && ShownOnScreen(b) && ReadQueryText(b) == text) return Log("floating bar: the chat didn't open");
+        Log("floating bar: the bar is gone, chat asked");
+        g_chatPicked = false;
+        if (InNewTabMode() && (!t_site.box.get() || t_site.box.get() == b)) ResetNewTabMode();
+    });
+}
+
+// Enter, after Tab chose the chat: Dia's own Enter, once its row is the selected one.
+static void SubmitToChat(int tries = 20) {
+    if (!BarOpen()) {
+        g_chatPicked = false;
+        return;
+    }
+    auto r = FindChatRow();
+    if (r.at >= 0 && r.selected == r.at) {
+        g_chatPicked = false;
+        Log("floating bar: asking the chat (row %d)", r.at);
+        if (InNewTabMode()) ResetNewTabMode();
+        return SendKeys({{VK_RETURN, true}, {VK_RETURN, false}});
+    }
+    if (tries <= 0) {
+        Log("floating bar: couldn't reach the chat row (%d, at %d, %d rows)", r.at, r.selected, r.rows);
+        return ForceChat();
+    }
+    if (r.at < 0) return ForceChat();
+    if (tries % 4 == 0) MoveSelection(r.at - (std::max)(r.selected, 0));
+    AfterFrames(2, [tries] {
+        if (g_chatPicked.load()) SubmitToChat(tries - 1);
+    });
 }
 
 // Tab in the floating bar. False when there's no site to search: the key is Dia's then.
@@ -1845,11 +1918,7 @@ static bool StartSiteSearch() {
     g_newTabUserArrowed = false;
     s.placeholder = box.PlaceholderText();
     box.PlaceholderText((s.site.ask ? L"Ask " : L"Search ") + s.site.name + L"\u2026");
-    s.label.Text(s.site.name);
-    s.label.Opacity(0.9);
-    s.key.Visibility(mux::Visibility::Collapsed);
-    s.hint.Padding({8, 0, 8, 0});
-    s.hint.Background(muxm::SolidColorBrush({0x38, 0x80, 0x80, 0x80}));
+    PaintHint(s.site.name, true);
     mux::FrameworkElement top = box;
     for (mux::DependencyObject d = box; d; d = muxm::VisualTreeHelper::GetParent(d)) {
         auto fe = d.try_as<mux::FrameworkElement>();
@@ -1953,6 +2022,7 @@ static void OnCommandBarPopoverVisibility(const mux::FrameworkElement& layout) {
 
 static void NoteCloseAsked(void* list);
 static void HandleFloatingNewTabSubmit() {
+    if (g_chatPicked.load() && !t_site.on) return SubmitToChat();
     if (!InNewTabMode() && g_pageBar.load() && t_site.box.get()) {  // Ctrl+L: a site's search or a picked row
         if (t_rows.selected >= 0) return OpenTopSite(t_rows.selected);
         if (t_site.on) {
@@ -2313,7 +2383,10 @@ static LRESULT CALLBACK FloatingNewTabWindowProc(HWND hwnd, UINT msg, WPARAM wp,
             else if (wp == VK_UP || wp == VK_DOWN) MoveTopSite(wp == VK_UP ? -1 : 1);
             else if (wp == VK_BACK) LeaveSiteSearch();
             else if (!StartSiteSearch() && !PickChatRow()) SendKeys({{VK_TAB, true}, {VK_TAB, false}});
+        } catch (winrt::hresult_error const& e) {
+            Log("floating bar: key %d failed, 0x%08lx", (int)wp, (unsigned long)e.code());
         } catch (...) {
+            Log("floating bar: key %d failed", (int)wp);
         }
         return 0;
     }
@@ -2337,6 +2410,9 @@ static LRESULT CALLBACK FloatingNewTabKeyProc(int code, WPARAM wp, LPARAM lp) {
                     if (HWND target = g_newTabKeyWindow.load()) PostMessageW(target, WM_FLOATING_NEW_TAB, 1, 0);
                 }
             }
+            if (down && vk != VK_TAB && vk != VK_RETURN && vk != VK_CONTROL && vk != VK_LCONTROL && vk != VK_RCONTROL &&
+                vk != VK_SHIFT && vk != VK_LSHIFT && vk != VK_RSHIFT && vk != VK_MENU && vk != VK_LMENU && vk != VK_RMENU)
+                g_chatPicked = false;  // (typing, or another row)
             if (vk == VK_TAB && up && g_newTabSwallowedTab.exchange(false)) return 1;
             bool barOpen = g_newTabMode.load() ? g_newTabLayoutVisible.load() : g_pageBar.load();
             if (vk == VK_TAB && down && barOpen &&
@@ -2361,8 +2437,8 @@ static LRESULT CALLBACK FloatingNewTabKeyProc(int code, WPARAM wp, LPARAM lp) {
                     return 1;
                 }
             }
-            // The Ctrl+L bar's Enter is Dia's, but for a picked top site or a site's search.
-            if (vk == VK_RETURN && down && !g_newTabMode.load() && g_pageBar.load() && (g_siteOn.load() || g_topSitePicked.load()) &&
+            // The Ctrl+L bar's Enter is Dia's, but for a picked top site, a site's search or the chat.
+            if (vk == VK_RETURN && down && !g_newTabMode.load() && g_pageBar.load() && (g_siteOn.load() || g_topSitePicked.load() || g_chatPicked.load()) &&
                 !((GetAsyncKeyState(VK_CONTROL) | GetAsyncKeyState(VK_SHIFT) | GetAsyncKeyState(VK_MENU)) & 0x8000)) {
                 DWORD fgPid = 0;
                 GetWindowThreadProcessId(GetForegroundWindow(), &fgPid);
@@ -2886,6 +2962,7 @@ struct LastTabRow {
     bool ordinary;  // after the separator
 };
 struct LastTabState {
+    double oneSince = 0;     // since when the list has had just one ordinary tab (0: it hasn't)
     winrt::weak_ref<muxc::Panel> panel;
     double selectedAt = -1e9;  // when an ordinary tab of this space was last seen selected
     std::wstring title;        // that tab's title, and how many tabs had it / were in the dock then
@@ -3209,6 +3286,8 @@ static bool LastTabClosing(const muxc::Panel& panel, const LastTabState& st, dou
     void* list = g_closeList.load();  // (every space has a list: only the one the tab was closed in counts)
     if (list ? list != winrt::get_abi(panel) : now - st.selectedAt > 600) return false;
     double changedAt = (std::max)(t_viewAddedAt, WindowNameChangedAt(TopWindowFor(panel.XamlRoot())));
+    // It was the only one before it was closed. (With a New Tab beside the closed tab, that's what is left: enough.)
+    if (!st.oneSince || st.oneSince > (std::min)(g_closeAskedAt.load(), changedAt)) return false;
     if (now - changedAt < 300 && changedAt > g_closeAskedAt.load() - 100) return true;
     for (auto& r : t_lastTabRows) {
         auto row = r.row.get();
@@ -3363,6 +3442,8 @@ void CheckLastTabClosed() {
             st.had = false;
             continue;
         }
+        if (OrdinaryTabCount(panel) != 1) st.oneSince = 0;
+        else if (!st.oneSince) st.oneSince = now;
         if (now - st.openedAt < 500) continue;  // the closed tab's row is still on its way out
         auto root = panel.XamlRoot();
         HWND top = root ? TopWindowFor(root) : nullptr;

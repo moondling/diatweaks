@@ -1180,8 +1180,17 @@ static void LayoutArcWin(ArcWinBar& b) {
     bool shown = host && host.Visibility() == mux::Visibility::Visible && host.ActualWidth() > 0;
     if (shown) AttachArcWinDisplay(b, host);
     auto reb = b.display.el.try_as<muxc::RichEditBox>();
-    // (On Dia's New Tab page the field says "New Tab": that's the empty state too.)
-    std::wstring text = shown && reb && !Ui_State(L"newTab") ? SiteOnly(reb) : L"";
+    // (On Dia's New Tab page the field is hidden or says "New Tab": that's the empty state too. Told by this field
+    // alone: a page opened from the New Tab page's box can leave that box behind for a while, and another
+    // window may show a New Tab page of its own.)
+    std::wstring text = shown && reb ? SiteOnly(reb) : L"";
+    if (text == L"New Tab") text.clear();
+    // Dia shows the site menu for a page only. Its field can still be empty then: the tab's title instead.
+    bool page = shown && siteMenu && !siteMenuHidden;
+    if (page && text.empty()) {
+        text = ActiveTabTitle(bar.XamlRoot());
+        if (text == L"New Tab") text.clear();  // (the title isn't up yet)
+    }
     // Ctrl+T's bar is opening an address in a new tab: the strip keeps the current tab's buttons (see
     // UpdateArcWindows) but shows the new address straight away, as Arc does.
     auto relay = RelaySite();
@@ -1249,12 +1258,12 @@ static void LayoutArcWin(ArcWinBar& b) {
     // command bar (Dia's own field is hidden there, so the pill takes the click itself).
     // A chat leaves the field empty too, but has a tab title: that's shown instead.
     std::wstring title;
-    if (empty && !(cards && ShownOnScreen(cards)) && !OnStartPage(bar.XamlRoot())) {
+    if (empty && !page && !(cards && ShownOnScreen(cards)) && !OnStartPage(bar.XamlRoot())) {
         if (reb) title = SiteOnly(reb);
         if (title.empty()) title = ActiveTabTitle(bar.XamlRoot());
         if (title == L"New Tab") title.clear();  // (its page isn't up yet)
     }
-    bool prompt = empty && title.empty();
+    bool prompt = empty && title.empty() && !page;  // (a page whose name isn't known yet: nothing)
     if (empty) text = prompt ? L"Search or Enter URL…" : title;
     // (A long path keeps the shortened text it was given, so it isn't measured again on every pass.)
     bool path = !empty && text.find(L'\\') != std::wstring::npos;
@@ -1486,7 +1495,8 @@ static void LayoutArcWin(ArcWinBar& b) {
             double hx = host.TransformToVisual(bar).TransformPoint({0, 0}).X;
             double left = x - hx - 2, right = left + group + 4;
             double top = 0, bottom = host.ActualHeight();
-            if (trailing && trailing.ActualHeight() > 0) {
+            // (With no site, Dia's buttons are at their own place, under the ones on the right: cut away too.)
+            if (!empty && trailing && trailing.ActualHeight() > 0) {
                 auto at = trailing.TransformToVisual(host).TransformPoint({0, 0});
                 left = (std::min)(left, (double)at.X);
                 right = (std::max)(right, (double)at.X + trailing.ActualWidth());
